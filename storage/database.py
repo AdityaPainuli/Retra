@@ -427,16 +427,21 @@ class Database:
     def agent_intervals(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
         """Merged stretches when a Claude Code session was working: each
         prompt until the session's next reply or recap (at most
-        AGENT_MAX_RUN), padded by AGENT_PAD on both sides."""
+        AGENT_MAX_RUN; a prompt with no answer yet runs until now), padded
+        by AGENT_PAD on both sides."""
+        # Reach back far enough for a capped, padded run to overlap `start`,
+        # and forward far enough to see the reply to a prompt near `end`.
+        reach = self.AGENT_MAX_RUN + self.AGENT_PAD
         try:
             with self._conn() as conn:
                 rows = conn.execute(
                     "SELECT session_id, timestamp, kind FROM agent_messages "
                     "WHERE timestamp >= ? AND timestamp < ? ORDER BY session_id, timestamp",
-                    ((start - self.AGENT_MAX_RUN).isoformat(), (end + self.AGENT_PAD).isoformat()),
+                    ((start - reach).isoformat(), (end + reach).isoformat()),
                 ).fetchall()
         except sqlite3.OperationalError:
             return []  # no Claude Code sessions table yet
+        now = datetime.now()
         spans = []
         for i, r in enumerate(rows):
             t = datetime.fromisoformat(r["timestamp"])
@@ -444,7 +449,10 @@ class Database:
             if r["kind"] == "prompt":
                 nxt = rows[i + 1] if i + 1 < len(rows) else None
                 if nxt is not None and nxt["session_id"] == r["session_id"]:
-                    until = min(datetime.fromisoformat(nxt["timestamp"]), t + self.AGENT_MAX_RUN)
+                    until = datetime.fromisoformat(nxt["timestamp"])
+                else:
+                    until = max(t, now)  # still working, or the session's last word
+                until = min(until, t + self.AGENT_MAX_RUN)
             spans.append((t - self.AGENT_PAD, until + self.AGENT_PAD))
         spans.sort()
         merged: list[tuple[datetime, datetime]] = []

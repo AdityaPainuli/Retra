@@ -60,3 +60,35 @@ def test_a_long_run_is_capped(tmp_path):
         "log_path": "/s2.jsonl", "log_size": 1, "log_mtime": 1.0,
     }, [(at(9, 0).isoformat(), "prompt", "go"), (at(14, 0).isoformat(), "reply", "done")])
     assert db.get_events_for_date(DAY)[0].category == "other"
+
+
+def test_a_narrow_read_keeps_the_credit(tmp_path):
+    _db(tmp_path)
+    events = ReadOnlyDatabase(tmp_path / "retra.db").get_events_between(at(10, 40), at(10, 41))
+    assert [e.category for e in events] == ["coding"]
+
+
+def test_a_capped_runs_padding_reaches_a_late_read(tmp_path):
+    db = Database(tmp_path / "retra.db")
+    db.insert_event(WindowEvent(timestamp=at(10, 33), app_name="Claude", window_title="Claude", category="other"))
+    db.save_agent_session({
+        "session_id": "s3", "source": "claude-code", "cwd": "/w", "project": "w", "branch": None,
+        "title": "t", "started_at": at(9, 30).isoformat(), "ended_at": at(12, 0).isoformat(),
+        "prompt_count": 1, "files": "[]", "prs": "[]", "last_status": None, "last_reply": None,
+        "log_path": "/s3.jsonl", "log_size": 1, "log_mtime": 1.0,
+    }, [(at(9, 30).isoformat(), "prompt", "go"), (at(12, 0).isoformat(), "reply", "done")])
+    assert db.get_events_for_date(DAY)[0].category == "coding"
+
+
+def test_a_prompt_still_running_counts_until_now(tmp_path):
+    db = Database(tmp_path / "retra.db")
+    now = datetime.now().replace(microsecond=0)
+    db.save_agent_session({
+        "session_id": "s4", "source": "claude-code", "cwd": "/w", "project": "w", "branch": None,
+        "title": "t", "started_at": (now - timedelta(minutes=20)).isoformat(), "ended_at": now.isoformat(),
+        "prompt_count": 1, "files": "[]", "prs": "[]", "last_status": None, "last_reply": None,
+        "log_path": "/s4.jsonl", "log_size": 1, "log_mtime": 1.0,
+    }, [((now - timedelta(minutes=20)).isoformat(), "prompt", "go")])
+    event = WindowEvent(timestamp=now - timedelta(minutes=1), app_name="Claude",
+                        window_title="Claude", category="other")
+    assert db.credit_agent_time([event])[0].category == "coding"
