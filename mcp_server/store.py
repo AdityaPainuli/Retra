@@ -254,6 +254,20 @@ class ReadOnlyDatabase(Database):
             rows = conn.execute(sql, (*params, limit)).fetchall()
         return [dict(r) for r in rows]
 
+    def get_repo_commits(self, start: datetime, end: datetime, limit: int, repo_path: str,
+                         repo: Optional[str] = None) -> list[dict]:
+        """Commits in [start, end) from one repository, newest first: the
+        checkout at `repo_path`, or any clone or worktree with code-host name
+        `repo`. Filtered in SQL so other repos can't crowd out the limit."""
+        sql = "SELECT * FROM git_commits WHERE committed_at >= ? AND committed_at < ? AND (repo_path = ?"
+        params: list = [start.isoformat(), end.isoformat(), repo_path]
+        if repo:
+            sql += " OR lower(coalesce(repo, '')) = ?"
+            params.append(repo.lower())
+        with self._conn() as conn:
+            rows = conn.execute(sql + ") ORDER BY committed_at DESC LIMIT ?", (*params, limit)).fetchall()
+        return [dict(r) for r in rows]
+
     def search_agent_messages(self, match: str, start: datetime, end: datetime,
                               limit: int) -> list[dict]:
         """Full-text search over session prompts and recaps, best first."""
@@ -275,6 +289,12 @@ def session_is_private(session) -> bool:
     """A session whose folder, project, repo or title matches the blocklist."""
     keys = set(session.keys())
     hay = " ".join(str(session[k] or "") for k in ("cwd", "project", "repo", "title") if k in keys)
+    return redact_text(hay) != hay
+
+
+def commit_is_private(c: dict) -> bool:
+    """A commit whose repository folder, project or repo name matches the blocklist."""
+    hay = " ".join(str(c.get(k) or "") for k in ("repo_path", "project", "repo"))
     return redact_text(hay) != hay
 
 

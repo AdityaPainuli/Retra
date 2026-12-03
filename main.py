@@ -23,6 +23,7 @@ Usage:
     python main.py backfill    Compile all existing daily notes into wiki
     python main.py mcp         Run the read-only MCP server (stdio) for local agents
     python main.py mcp-usage   Show how often agents called the MCP server, per week
+    python main.py brief [--hook]  Print the session-start brief for this folder (--hook: read a Claude Code hook's JSON from stdin)
     python main.py wiki-eval [--pages N]  Check sampled wiki claims against the raw records
     python main.py agent-eval [--model M] [--runs N]  Score an agent's answers with and without Retra
     python main.py install     Install as macOS Launch Agent (auto-start on login)
@@ -30,6 +31,8 @@ Usage:
     python main.py install <agent>    Add Retra's MCP server and skill to claude, codex or cursor
     python main.py install --list     Show each agent and whether Retra is installed there
     python main.py uninstall <agent>  Remove Retra's MCP server and skill from an agent
+    python main.py install brief-hook    Give every new Claude Code session the brief (SessionStart hook)
+    python main.py uninstall brief-hook  Remove that hook
 """
 
 import sys
@@ -257,6 +260,16 @@ def cmd_mcp():
     run()
 
 
+def cmd_brief(*args: str):
+    from mcp_server import brief
+    if "--hook" in args:
+        text = brief.run_hook(sys.stdin.read())
+    else:
+        text = brief.build(os.getcwd())
+    if text:
+        print(text)
+
+
 def cmd_mcp_usage():
     from mcp_server.usage import weekly_report
     print(weekly_report())
@@ -469,6 +482,15 @@ def cmd_install_agent(agent: str):
     if agent == "--list":
         print(list_hosts())
         return
+    if agent == "brief-hook":
+        from mcp_server.install import install_hook
+        try:
+            changed = install_hook()
+        except InstallError as e:
+            print(f"[Retra] Not installed: {e}")
+            sys.exit(1)
+        print(f"  Wrote {changed[0]}" if changed else "[Retra] Brief hook already installed, nothing changed")
+        return
     try:
         changed = install(agent)
     except InstallError as e:
@@ -483,10 +505,10 @@ def cmd_install_agent(agent: str):
 
 
 def cmd_uninstall_agent(agent: str):
-    from mcp_server.install import InstallError, uninstall
+    from mcp_server.install import InstallError, uninstall, uninstall_hook
 
     try:
-        removed = uninstall(agent)
+        removed = uninstall_hook() if agent == "brief-hook" else uninstall(agent)
     except InstallError as e:
         print(f"[Retra] Not uninstalled: {e}")
         sys.exit(1)
@@ -512,6 +534,7 @@ COMMANDS = {
     "backfill": cmd_backfill,
     "mcp": cmd_mcp,
     "mcp-usage": cmd_mcp_usage,
+    "brief": cmd_brief,
     "wiki-eval": cmd_wiki_eval,
     "agent-eval": cmd_agent_eval,
     "install": cmd_install,
@@ -532,7 +555,7 @@ def main():
         sys.exit(1)
 
     # Pass extra args to commands that accept them
-    if command in ("compile", "wiki-eval", "agent-eval"):
+    if command in ("compile", "wiki-eval", "agent-eval", "brief"):
         COMMANDS[command](*sys.argv[2:])
     elif command in ("journal", "wiki-diff") and len(sys.argv) > 2:
         COMMANDS[command](sys.argv[2])

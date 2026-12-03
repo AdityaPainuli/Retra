@@ -22,6 +22,8 @@ from mcp_server.store import PRIVATE, redact_text
 # as real use.
 USAGE_PATH = Path(os.environ.get("RETRA_USAGE_PATH") or DATA_DIR / "mcp_usage.jsonl")
 MAX_ARG_CHARS = 200
+# Logged by the session-start hook, not by an agent, so reported apart.
+BRIEF_TOOL = "session_brief"
 _URL_TAIL_RE = re.compile(r"(\S)[?#]\S+")
 
 
@@ -85,11 +87,14 @@ def weekly_report(weeks: int = 8, path: Path = USAGE_PATH) -> str:
     lines = [f"Agent calls to Retra, last {weeks} weeks ({len(calls)} logged in total)", ""]
     for i in range(weeks):
         week = this_monday - timedelta(weeks=i)
-        wc = by_week.get(week, [])
+        wc = [c for c in by_week.get(week, []) if c["tool"] != BRIEF_TOOL]
+        briefs = len(by_week.get(week, [])) - len(wc)
         failed = sum(1 for c in wc if not c.get("ok", True))
         head = f"Week of {week.isoformat()}: {len(wc)} call(s)"
         if failed:
             head += f", {failed} failed"
+        if briefs:
+            head += f" (plus {briefs} session brief(s))"
         lines.append(head)
         if not wc:
             continue
