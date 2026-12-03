@@ -327,3 +327,20 @@ def test_install_holds_the_lock(home, root, monkeypatch):
     monkeypatch.setattr(inst, "_plan_install", plan)
     install("cursor", home, root)
     assert seen
+
+
+def test_brief_hook_installs_once_and_keeps_other_hooks(tmp_path):
+    from mcp_server.install import install_hook, uninstall_hook
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    other = {"hooks": [{"type": "command", "command": "notify"}]}
+    settings.write_text(json.dumps({"model": "x", "hooks": {"SessionStart": [other]}}))
+
+    assert install_hook(home=tmp_path)
+    assert install_hook(home=tmp_path) == []
+    groups = json.loads(settings.read_text())["hooks"]["SessionStart"]
+    assert groups[0] == other and len(groups) == 2
+    assert groups[1]["hooks"][0]["command"].endswith("main.py brief --hook")
+
+    assert uninstall_hook(home=tmp_path)
+    assert json.loads(settings.read_text()) == {"model": "x", "hooks": {"SessionStart": [other]}}

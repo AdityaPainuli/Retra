@@ -433,3 +433,72 @@ def list_hosts(home: Path | None = None, root: Path = PROJECT_ROOT) -> str:
             f"~/{user['mcpConfig']['relativePath']}, ~/{user['skillDirectory']}/{SKILL_NAME}/"
         )
     return "\n".join(rows)
+
+
+# ── Session-start brief hook (Claude Code) ───────────────────
+
+HOOK_EVENT = "SessionStart"
+HOOK_MATCHER = "startup|clear|compact"
+HOOK_SETTINGS = ".claude/settings.json"
+
+
+def hook_command(root: Path = PROJECT_ROOT) -> str:
+    python = root / "venv" / "bin" / "python"
+    if not python.exists():
+        python = Path(sys.executable)
+    return f"{python} {root / 'main.py'} brief --hook"
+
+
+def _hook_group(root: Path) -> dict:
+    return {"matcher": HOOK_MATCHER,
+            "hooks": [{"type": "command", "command": hook_command(root), "timeout": 10}]}
+
+
+def _is_ours(group: dict) -> bool:
+    """A group whose only hook runs some checkout's `main.py brief --hook`."""
+    hooks = group.get("hooks") or []
+    return len(hooks) == 1 and str(hooks[0].get("command", "")).endswith("main.py brief --hook")
+
+
+def _read_settings(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text() or "{}")
+    except json.JSONDecodeError as e:
+        raise InstallError(f"{path} isn't valid JSON ({e}); fix it and run again.")
+
+
+def install_hook(home: Path | None = None, root: Path = PROJECT_ROOT) -> list[str]:
+    """Add the brief as a Claude Code SessionStart hook, replacing only a
+    group Retra wrote before. Returns what changed."""
+    path = (home or Path.home()) / HOOK_SETTINGS
+    with _install_lock(root):
+        settings = _read_settings(path)
+        groups = settings.get("hooks", {}).get(HOOK_EVENT, [])
+        want = _hook_group(root)
+        if want in groups and sum(map(_is_ours, groups)) == 1:
+            return []
+        new = copy.deepcopy(settings)
+        new.setdefault("hooks", {})[HOOK_EVENT] = [g for g in groups if not _is_ours(g)] + [want]
+        _atomic_write(path, (json.dumps(new, indent=2) + "\n").encode())
+    return [f"{HOOK_EVENT} hook `{hook_command(root)}` in {path}"]
+
+
+def uninstall_hook(home: Path | None = None, root: Path = PROJECT_ROOT) -> list[str]:
+    path = (home or Path.home()) / HOOK_SETTINGS
+    with _install_lock(root):
+        settings = _read_settings(path)
+        groups = settings.get("hooks", {}).get(HOOK_EVENT, [])
+        keep = [g for g in groups if not _is_ours(g)]
+        if len(keep) == len(groups):
+            return []
+        new = copy.deepcopy(settings)
+        if keep:
+            new["hooks"][HOOK_EVENT] = keep
+        else:
+            del new["hooks"][HOOK_EVENT]
+            if not new["hooks"]:
+                del new["hooks"]
+        _atomic_write(path, (json.dumps(new, indent=2) + "\n").encode())
+    return [f"{HOOK_EVENT} hook from {path}"]
