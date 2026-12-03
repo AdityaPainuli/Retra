@@ -399,7 +399,7 @@ class Database:
                 ORDER BY timestamp ASC
             """, (target_date.isoformat(),)).fetchall()
 
-        return [
+        events = [
             WindowEvent(
                 id=r["id"],
                 timestamp=datetime.fromisoformat(r["timestamp"]),
@@ -415,6 +415,61 @@ class Database:
             )
             for r in rows
         ]
+        return self.credit_agent_time(events)
+
+    # Claude's desktop app hosts both chat and Claude Code, and its window
+    # title is only ever "Claude", so capture files it as "other". Time in
+    # it while a Claude Code session was working is coding.
+    AGENT_APPS = {"Claude"}
+    AGENT_PAD = timedelta(minutes=5)      # reading a reply, typing the next prompt
+    AGENT_MAX_RUN = timedelta(minutes=60)  # longest a prompt counts as "still working"
+
+    def agent_intervals(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+        """Merged stretches when a Claude Code session was working: each
+        prompt until the session's next reply or recap (at most
+        AGENT_MAX_RUN), padded by AGENT_PAD on both sides."""
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT session_id, timestamp, kind FROM agent_messages "
+                    "WHERE timestamp >= ? AND timestamp < ? ORDER BY session_id, timestamp",
+                    ((start - self.AGENT_MAX_RUN).isoformat(), (end + self.AGENT_PAD).isoformat()),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []  # no Claude Code sessions table yet
+        spans = []
+        for i, r in enumerate(rows):
+            t = datetime.fromisoformat(r["timestamp"])
+            until = t
+            if r["kind"] == "prompt":
+                nxt = rows[i + 1] if i + 1 < len(rows) else None
+                if nxt is not None and nxt["session_id"] == r["session_id"]:
+                    until = min(datetime.fromisoformat(nxt["timestamp"]), t + self.AGENT_MAX_RUN)
+            spans.append((t - self.AGENT_PAD, until + self.AGENT_PAD))
+        spans.sort()
+        merged: list[tuple[datetime, datetime]] = []
+        for a, b in spans:
+            if merged and a <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        return merged
+
+    def credit_agent_time(self, events: list[WindowEvent]) -> list[WindowEvent]:
+        """Recategorize Claude desktop events that fall inside a Claude Code
+        working stretch as coding. Returns the same list."""
+        candidates = [e for e in events if e.app_name in self.AGENT_APPS and not e.is_idle
+                      and e.category == "other"]
+        if not candidates:
+            return events
+        intervals = self.agent_intervals(candidates[0].timestamp, candidates[-1].timestamp)
+        i = 0
+        for e in candidates:  # both sorted by time
+            while i < len(intervals) and intervals[i][1] < e.timestamp:
+                i += 1
+            if i < len(intervals) and intervals[i][0] <= e.timestamp:
+                e.category = "coding"
+        return events
 
     def get_dates_with_events(self, start_date: date, end_date: date) -> list[str]:
         """Return list of date strings that have window events in the range."""
@@ -518,6 +573,9 @@ class Database:
             elif (
                 event.app_name == current.app_name
                 and (event.timestamp - current.end_time).total_seconds() <= merge_threshold
+                # Claude's app switches between chat and Claude Code
+                # (credit_agent_time), so keep the two apart.
+                and not (event.app_name in self.AGENT_APPS and event.category != current.category)
             ):
                 # Merge into current session
                 current.end_time = event.timestamp
@@ -583,6 +641,7 @@ class Database:
                 and s.app_name == merged[-1].app_name
                 and s.category != "idle"
                 and merged[-1].category != "idle"
+                and not (s.app_name in self.AGENT_APPS and s.category != merged[-1].category)
                 and (s.start_time - merged[-1].end_time).total_seconds() <= max_merge_gap
             ):
                 prev = merged[-1]

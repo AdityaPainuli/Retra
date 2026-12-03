@@ -79,7 +79,7 @@ class ReadOnlyDatabase(Database):
                 WHERE timestamp >= ? AND timestamp < ?
                 ORDER BY timestamp ASC
             """, (start.isoformat(), end.isoformat())).fetchall()
-        return [
+        return self.credit_agent_time([
             WindowEvent(
                 id=r["id"],
                 timestamp=datetime.fromisoformat(r["timestamp"]),
@@ -92,7 +92,7 @@ class ReadOnlyDatabase(Database):
                 project_hint=r["project_hint"],
             )
             for r in rows
-        ]
+        ])
 
     def get_latest_event(self) -> Optional[WindowEvent]:
         with self._conn() as conn:
