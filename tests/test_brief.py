@@ -67,3 +67,45 @@ def test_hook_never_fails_the_session(retra, monkeypatch):
     monkeypatch.setattr(brief, "log_call", lambda *a, **kw: None)
     monkeypatch.setattr(brief, "build", lambda *a, **kw: 1 / 0)
     assert brief.run_hook("not json") == ""
+
+
+def _commit(db, repo_path, sha, subject, at, project=None, repo=None):
+    db.save_commits([{"repo_path": repo_path, "sha": sha, "project": project or os.path.basename(repo_path),
+                      "repo": repo, "committed_at": at.isoformat(), "authored_at": None, "author": "me",
+                      "subject": subject, "body": ""}])
+
+
+def test_brief_hides_a_blocked_project_and_its_commits(retra):
+    db = _db()
+    _commit(db, "/work/bank-app", "b" * 40, "Move ledger", retra.now)
+    text = brief.build("/work/bank-app", now=retra.now + timedelta(minutes=1))
+    assert "This project" not in text and "Move ledger" not in text
+
+
+def test_brief_finds_the_project_from_a_subfolder(retra, tmp_path):
+    import subprocess
+    repo = tmp_path / "proj"
+    (repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    root = os.path.realpath(repo)
+    db = _db()
+    _session(db, "s9", root, "proj", "Root session", retra.now, "Stopped at the parser")
+    _commit(db, root, "c" * 40, "Parse headers", retra.now)
+    text = brief.build(str(repo / "src"), now=retra.now + timedelta(minutes=1))
+    assert "## This project: proj" in text
+    assert '"Root session"' in text and "Parse headers" in text
+
+
+def test_other_repos_dont_crowd_out_this_projects_commits(retra):
+    db = _db()
+    _commit(db, "/work/retra", "d" * 40, "Old but ours", retra.now - timedelta(days=2))
+    for i in range(60):
+        _commit(db, "/work/other", f"{i:040x}", f"Other {i}", retra.now - timedelta(minutes=i))
+    assert "Old but ours" in brief.build("/work/retra", now=retra.now + timedelta(minutes=1))
+
+
+def test_hook_survives_a_failing_logger(retra, monkeypatch):
+    def broken(*a, **kw):
+        raise ValueError("bad settings")
+    monkeypatch.setattr(brief, "log_call", broken)
+    assert "## This project: retra" in brief.run_hook(json.dumps({"cwd": "/work/retra"}))

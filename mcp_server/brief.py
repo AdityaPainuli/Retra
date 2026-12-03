@@ -13,13 +13,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import time
 from datetime import date, datetime, timedelta
 from typing import Optional
 
 from mcp_server.status import status as retra_status
 from mcp_server.store import (
-    MAX_RESULTS, get_db, load_spans, project_breakdown, redact_text, session_is_private, short,
+    MAX_RESULTS, commit_is_private, get_db, load_spans, project_breakdown, redact_text,
+    session_is_private, short,
 )
 from mcp_server.usage import BRIEF_TOOL, log_call
 
@@ -39,9 +41,20 @@ def _hm(stamp: Optional[str]) -> str:
     return (stamp or "")[5:16].replace("T", " ")
 
 
-def _in_project(session: dict, cwd: str, repo: Optional[str]) -> bool:
+def _project_root(cwd: str) -> str:
+    """The git checkout `cwd` is in, so a session opened in a subfolder
+    still finds the project's history. Falls back to `cwd` itself."""
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return os.path.realpath(top or cwd)
+
+
+def _in_project(session: dict, root: str, repo: Optional[str]) -> bool:
     folder = session.get("cwd") or ""
-    if folder == cwd or folder.startswith(cwd.rstrip("/") + "/"):
+    if folder == root or folder.startswith(root.rstrip("/") + "/"):
         return True
     return bool(repo) and (session.get("repo") or "").lower() == repo.lower()
 
@@ -97,25 +110,30 @@ def build(cwd: Optional[str] = None, exclude_session: Optional[str] = None,
     sessions = [s for s in sessions if not session_is_private(s) and s["session_id"] != exclude_session]
 
     here: list[dict] = []
-    if cwd:
-        cwd = os.path.realpath(cwd)
-        repo = next((s.get("repo") for s in sessions if s.get("cwd") == cwd and s.get("repo")), None)
-        here = [s for s in sessions if _in_project(s, cwd, repo)]
-        name = (here[0]["project"] if here else None) or os.path.basename(cwd)
+    root = _project_root(cwd) if cwd else None
+    if root and redact_text(root) == root:
+        here = [s for s in sessions if _in_project(s, root, None)]
+        repo = next((s.get("repo") for s in here if s.get("repo")), None)
+        commit_start = _start_of(today - timedelta(days=COMMIT_DAYS))
+        try:
+            commits = db.get_repo_commits(commit_start, now + timedelta(minutes=1), 50, root)
+            repo = repo or next((c.get("repo") for c in commits if c.get("repo")), None)
+            if repo:
+                commits = db.get_repo_commits(commit_start, now + timedelta(minutes=1), 50, root, repo)
+        except sqlite3.OperationalError:
+            commits = []
+        if repo:
+            here = [s for s in sessions if _in_project(s, root, repo)]
+        name = (here[0]["project"] if here else None) or os.path.basename(root)
         if repo and repo.lower() != name.lower():
             name = f"{name} (repo {repo})"
         section = [f"\n## This project: {name}"]
         if here:
             section.append("Recent sessions here, newest first, with where each stopped:")
             section += [_session_line(s, 400) for s in here[:MAX_PROJECT_SESSIONS]]
-        try:
-            commits = db.get_commits(_start_of(today - timedelta(days=COMMIT_DAYS)),
-                                     now + timedelta(minutes=1), 50)
-        except sqlite3.OperationalError:
-            commits = []
         seen: set[str] = set()
         commits = [c for c in commits
-                   if (c.get("repo_path") == cwd or (repo and (c.get("repo") or "").lower() == repo.lower()))
+                   if not commit_is_private(c)
                    and redact_text(c.get("subject") or "") == (c.get("subject") or "")
                    and not (c["sha"] in seen or seen.add(c["sha"]))]
         if commits:
@@ -163,7 +181,9 @@ def run_hook(stdin_text: str) -> str:
         ok = True
     except Exception:
         text = ""
-    finally:
+    try:
         log_call(BRIEF_TOOL, "session-start-hook", args,
                  ms=int((time.monotonic() - started) * 1000), ok=ok, chars=len(text))
+    except Exception:
+        pass  # e.g. unreadable settings: the brief (or nothing) still goes out
     return text

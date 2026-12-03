@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import tomllib
@@ -446,7 +447,9 @@ def hook_command(root: Path = PROJECT_ROOT) -> str:
     python = root / "venv" / "bin" / "python"
     if not python.exists():
         python = Path(sys.executable)
-    return f"{python} {root / 'main.py'} brief --hook"
+    # The checkout is quoted on its own, so the command keeps the
+    # `main.py brief --hook` suffix that _is_ours looks for.
+    return f"{shlex.quote(str(python))} {shlex.quote(str(root))}/main.py brief --hook"
 
 
 def _hook_group(root: Path) -> dict:

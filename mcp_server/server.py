@@ -24,7 +24,7 @@ from mcp.types import ToolAnnotations
 from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
-    active_hours, app_breakdown, category_breakdown, compact_url, filter_project,
+    active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
     MAX_RESULTS, get_db, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
     redact_highlighted, redact_text, session_is_private, short, timeline, title_breakdown, url_breakdown,
 )
@@ -609,12 +609,7 @@ def _unique_commits(rows: list[dict]) -> list[dict]:
     """Visible commits, each once: worktrees and clones of one repo hold the
     same commits."""
     seen: set[str] = set()
-    return [c for c in rows if not _commit_private(c) and not (c["sha"] in seen or seen.add(c["sha"]))]
-
-
-def _commit_private(c: dict) -> bool:
-    hay = " ".join(str(c.get(k) or "") for k in ("repo_path", "project", "repo"))
-    return redact_text(hay) != hay
+    return [c for c in rows if not commit_is_private(c) and not (c["sha"] in seen or seen.add(c["sha"]))]
 
 
 @tool("commits")

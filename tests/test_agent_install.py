@@ -344,3 +344,10 @@ def test_brief_hook_installs_once_and_keeps_other_hooks(tmp_path):
 
     assert uninstall_hook(home=tmp_path)
     assert json.loads(settings.read_text()) == {"model": "x", "hooks": {"SessionStart": [other]}}
+
+
+def test_brief_hook_quotes_paths_with_spaces(tmp_path):
+    from mcp_server.install import _is_ours, hook_command
+    cmd = hook_command(tmp_path / "my checkout")
+    assert f"'{tmp_path / 'my checkout'}'/main.py brief --hook" in cmd
+    assert _is_ours({"hooks": [{"command": cmd}]})
