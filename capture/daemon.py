@@ -206,7 +206,8 @@ class CaptureDaemon:
             # After the calendar: transcripts are matched to its events.
             if sources.transcripts:
                 try:
-                    saved = sync_transcripts(self.db, sources.transcripts, should_stop=lambda: not self.running)
+                    saved = sync_transcripts(self.db, sources.transcripts, should_stop=lambda: not self.running,
+                                             retention_days=retention)
                     if saved:
                         log.info(f"Synced {saved} meeting transcript(s)")
                 except Exception as e:

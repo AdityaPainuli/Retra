@@ -87,6 +87,12 @@ def name_time(name: str) -> Optional[datetime]:
     return dt
 
 
+def name_has_time(name: str) -> bool:
+    """Whether a file name gives a time of day, not just a date (00:00 counts)."""
+    m = _NAME_TIME_RE.search(name)
+    return bool(m and m.group(4) is not None)
+
+
 def _title(name: str) -> str:
     stem = re.sub(r"\.(txt|md|vtt|srt|docx)$", "", name, flags=re.I)
     stem = re.sub(r"\s*-\s*(Transcript|Notes by Gemini)\s*$", "", stem, flags=re.I)
@@ -153,11 +159,15 @@ def _words(text: str) -> set[str]:
     return set(_WORD_RE.findall(text.lower()))
 
 
-def match_event(db, title: str, named: Optional[datetime], created: datetime) -> Optional[str]:
+def match_event(db, title: str, named: Optional[datetime], created: datetime,
+                timed: Optional[bool] = None) -> Optional[str]:
     """The calendar event a transcript records: near the time in its name,
     else one that started up to CREATED_AFTER_START before the file was
-    created. Ties go to the closest title, then the closest time."""
-    if named and (named.hour or named.minute):
+    created. Ties go to the closest title, then the closest time. `timed`
+    says the name gave a time of day (default: a time other than 00:00)."""
+    if timed is None:
+        timed = bool(named and (named.hour or named.minute))
+    if named and timed:
         lo, hi, anchor = named - NAMED_TIME_SLACK, named + NAMED_TIME_SLACK, named
     else:
         lo, hi, anchor = created - CREATED_AFTER_START, created + timedelta(minutes=5), created
@@ -167,7 +177,7 @@ def match_event(db, title: str, named: Optional[datetime], created: datetime) ->
         start = datetime.fromisoformat(e["start"])
         if e.get("all_day") or not (lo <= start <= hi):
             continue
-        if named and not (named.hour or named.minute) and start.date() != named.date():
+        if named and not timed and start.date() != named.date():
             continue
         overlap = len(words & _words(e["title"]))
         key = (-overlap, abs((start - anchor).total_seconds()))
@@ -179,9 +189,11 @@ def match_event(db, title: str, named: Optional[datetime], created: datetime) ->
 # ── Sync ─────────────────────────────────────────────────────────
 
 def sync_transcripts(db, sources: list[dict], should_stop: Callable[[], bool] = lambda: False,
-                     drive_factory=_default_drive) -> int:
-    """Store new and changed transcripts from every source. Returns how many."""
+                     drive_factory=_default_drive, retention_days: int = 0) -> int:
+    """Store new and changed transcripts from every source, skipping any
+    older than `retention_days` (0 keeps all). Returns how many."""
     saved = 0
+    cutoff = datetime.now() - timedelta(days=retention_days) if retention_days > 0 else None
     for cfg in sources:
         if should_stop():
             break
@@ -190,8 +202,14 @@ def sync_transcripts(db, sources: list[dict], should_stop: Callable[[], bool] = 
             drive = cfg.get("kind") == "google_drive"
             # Drive is asked only for files changed since its last complete
             # scan; a folder is listed whole (a file copied in keeps its old date).
-            files = _drive_files(cfg, db.transcript_cursor(key), drive_factory) if drive else _folder_files(cfg, None)
-            newest, complete = None, True
+            if drive:
+                after = db.transcript_cursor(key)
+                if cutoff and (after is None or after < cutoff):
+                    after = cutoff
+                files = _drive_files(cfg, after, drive_factory)
+            else:
+                files = _folder_files(cfg, None)
+            newest, complete, first_failed = None, True, None
             for f in files:
                 if should_stop():
                     complete = False
@@ -199,24 +217,36 @@ def sync_transcripts(db, sources: list[dict], should_stop: Callable[[], bool] = 
                 newest = max(newest or f["modified"], f["modified"])
                 if db.transcript_modified(f"{key}#{f['file_id']}") == f["modified"].isoformat():
                     continue
-                text = redact(f["read"]() or "")[:MAX_TEXT_CHARS]
+                title, named = _title(f["name"]), name_time(f["name"])
+                if cutoff and (named or f["created"]) < cutoff:
+                    continue
+                try:
+                    text = redact(f["read"]() or "")[:MAX_TEXT_CHARS]
+                except Exception as e:
+                    # One unreadable file mustn't hold up the rest; it's tried again next sync.
+                    log.warning(f"Couldn't read transcript {f['name']} from {key}: {e}")
+                    first_failed = min(first_failed or f["modified"], f["modified"])
+                    continue
                 if not text.strip():
                     continue
-                title, named = _title(f["name"]), name_time(f["name"])
                 db.save_transcript({
                     "id": f"{key}#{f['file_id']}", "source": key, "file_id": f["file_id"],
                     "title": title, "file_name": f["name"], "url": f["url"],
                     "started_at": (named or f["created"]).isoformat(timespec="seconds"),
                     "created": f["created"].isoformat(timespec="seconds"),
                     "modified": f["modified"].isoformat(),
-                    "event_id": match_event(db, title, named, f["created"]),
+                    "event_id": match_event(db, title, named, f["created"], name_has_time(f["name"])),
                     "text": text, "synced_at": datetime.now().isoformat(timespec="seconds"),
                 })
                 saved += 1
             # Move the cursor only after a whole scan: Drive lists newest
             # first, so a cursor from a partial scan would skip older files.
+            # A file that failed to read keeps the cursor just before it.
             if drive and complete and newest:
-                db.set_transcript_cursor(key, newest)
+                cursor = newest if first_failed is None else first_failed - timedelta(microseconds=1)
+                old = db.transcript_cursor(key)
+                if old is None or cursor > old:
+                    db.set_transcript_cursor(key, cursor)
         except Exception as e:
             log.warning(f"Transcript sync failed for {cfg.get('kind')} {cfg.get('account') or cfg.get('path')}: {e}")
     rematch(db)
@@ -228,5 +258,6 @@ def rematch(db, days: int = 30):
     meeting moved (a moved event gets a new id)."""
     for t in db.unmatched_transcripts(datetime.now() - timedelta(days=days)):
         named = name_time(t["file_name"])
-        if event_id := match_event(db, t["title"], named, datetime.fromisoformat(t["created"])):
+        if event_id := match_event(db, t["title"], named, datetime.fromisoformat(t["created"]),
+                                   name_has_time(t["file_name"])):
             db.set_transcript_event(t["id"], event_id)

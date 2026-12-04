@@ -285,3 +285,89 @@ def test_a_search_hit_on_a_blocked_word_stays_hidden(retra):
     day = DAY.isoformat()
     hits = _call(retra, "transcripts", {"query": "chase", "since": day, "until": day})["transcripts"]
     assert all("chase" not in h.get("snippet", "") for h in hits)
+
+
+def test_retention_skips_and_purges_old_transcripts(tmp_path):
+    db = Database(tmp_path / "retra.db")
+    now = datetime.now().replace(microsecond=0)
+    old, new = now - timedelta(days=40), now - timedelta(days=1)
+    work = FakeDrive([drive_file("old", "Old - Transcript", old, "old talk"),
+                      drive_file("new", "New - Transcript", new, "new talk")])
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    (folder / f"Standup {old:%Y-%m-%d %H:%M}.txt").write_text("old standup")
+    sources = [{"kind": "google_drive", "account": "w"}, {"kind": "folder", "path": str(folder)}]
+    assert transcripts.sync_transcripts(db, sources, drive_factory=lambda a: work, retention_days=30) == 1
+    assert work.asked_after[0] >= (now - timedelta(days=30, minutes=1)).astimezone().isoformat()
+    assert [t["id"] for t in db.get_transcripts(now - timedelta(days=400), now, 10)] == ["drive:w#new"]
+
+    # Stored before retention was set: purged with the rest of the old activity.
+    sources[0]["account"] = "w2"
+    transcripts.sync_transcripts(db, sources, drive_factory=lambda a: work)
+    assert len(db.get_transcripts(now - timedelta(days=400), now, 10)) == 4
+    db.cleanup_old_data(event_retention_days=30)
+    assert {t["id"] for t in db.get_transcripts(now - timedelta(days=400), now, 10)} == {"drive:w#new", "drive:w2#new"}
+    assert db.get_transcripts(now - timedelta(days=400), now, 10, match='"standup"*') == []
+
+
+def test_an_unreadable_file_doesnt_stop_the_rest_and_is_retried(db):
+    class Flaky(FakeDrive):
+        broken = True
+
+        def text(self, f):
+            if f["id"] == "bad" and self.broken:
+                raise google_drive.DriveError("export failed")
+            return f["body"]
+    work = Flaky([drive_file("new", "A - Transcript", at(12), "a"), drive_file("bad", "B - Transcript", at(11), "b"),
+                  drive_file("old", "C - Transcript", at(10), "c")])
+    assert transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}],
+                                        drive_factory=lambda a: work) == 2
+    assert db.transcript_cursor("drive:w") < at(11)
+    work.broken = False
+    assert transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}],
+                                        drive_factory=lambda a: work) == 1
+    assert db.transcript_cursor("drive:w") == at(12)
+
+
+def test_a_midnight_name_time_is_a_time(db):
+    db.replace_calendar_events(at(0), at(23, 59), [event("m", "Late call", at(0), at(0, 30))])
+    named = transcripts.name_time("Late call - 2026/11/05 00:00 - Transcript")
+    assert transcripts.name_has_time("Late call - 2026/11/05 00:00 - Transcript")
+    assert not transcripts.name_has_time("Late call - 2026/11/05 - Transcript")
+    assert transcripts.match_event(db, "Late call", named, at(5), timed=True) == f"m@{at(0).isoformat()}"
+
+
+def test_a_long_blocked_line_hides_its_snippet(retra):
+    db = Database(os.environ["RETRA_DB_PATH"])
+    line = "open chase.com and " + "talk " * 60 + "about the deck"
+    work = FakeDrive([drive_file("w1", "Notes - Transcript", at(11), line + "\nother things")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], drive_factory=lambda a: work)
+    day = DAY.isoformat()
+    [hit] = _call(retra, "transcripts", {"query": "deck", "since": day, "until": day})["transcripts"]
+    assert "snippet" not in hit
+
+
+def test_a_blocked_subfolder_or_file_name_hides_the_transcript(retra, tmp_path, monkeypatch):
+    from config import settings as settings_mod
+    monkeypatch.setattr(settings_mod.get_settings().privacy, "blocked_apps", ["Gemini"])
+    db = Database(os.environ["RETRA_DB_PATH"])
+    root = tmp_path / "T"
+    (root / "chase.com").mkdir(parents=True)
+    (root / "chase.com" / f"Weekly {DAY} 10:00.txt").write_text("balance talk")
+    transcripts.sync_transcripts(db, [{"kind": "folder", "path": str(root)}])
+    work = FakeDrive([drive_file("g1", "Standup - Notes by Gemini", at(11), "standup talk")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], drive_factory=lambda a: work)
+    day = DAY.isoformat()
+    assert _call(retra, "transcripts", {"since": day, "until": day})["transcripts"] == []
+    assert _call(retra, "transcripts", {"query": "talk", "since": day, "until": day})["transcripts"] == []
+
+
+def test_a_transcript_of_a_deleted_blocked_meeting_stays_hidden(retra):
+    db = Database(os.environ["RETRA_DB_PATH"])
+    db.replace_calendar_events(at(0), at(23, 59), [event("a", "chase.com review", at(10), at(11))])
+    work = FakeDrive([drive_file("w1", "Weekly - 2026/11/05 10:00 - Transcript", at(11), "balance talk")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], drive_factory=lambda a: work)
+    db.replace_calendar_events(at(0), at(23, 59), [])
+    day = DAY.isoformat()
+    assert _call(retra, "transcripts", {"since": day, "until": day})["transcripts"] == []
+    assert "error" in _call(retra, "transcript", {"transcript_id": "drive:w#w1"})

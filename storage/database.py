@@ -933,6 +933,20 @@ class Database:
             return []  # read-only store on a database from before calendar sync
         return [dict(r) for r in rows]
 
+    def get_calendar_events_by_id(self, event_ids: list[str]) -> dict[str, dict]:
+        ids = list(dict.fromkeys(i for i in event_ids if i))
+        out: dict[str, dict] = {}
+        try:
+            with self._conn() as conn:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    for r in conn.execute(f"SELECT * FROM calendar_events WHERE event_id IN "
+                                          f"({', '.join('?' * len(chunk))})", chunk):
+                        out[r["event_id"]] = dict(r)
+        except sqlite3.OperationalError:
+            pass
+        return out
+
     # ── Transcripts ───────────────────────────────────────────────
 
     def save_transcript(self, t: dict):
@@ -974,7 +988,8 @@ class Database:
         with self._conn() as conn:
             conn.execute("UPDATE transcripts SET event_id = ? WHERE id = ?", (event_id, transcript_id))
 
-    _TRANSCRIPT_COLS = "t.id, t.source, t.title, t.url, t.started_at, t.event_id, length(t.text) AS chars"
+    _TRANSCRIPT_COLS = ("t.id, t.source, t.title, t.file_name, t.url, t.started_at, t.event_id, "
+                        "length(t.text) AS chars")
 
     def get_transcripts(self, start: datetime, end: datetime, limit: int,
                         match: Optional[str] = None, marks: tuple[str, str] = ("[", "]")) -> list[dict]:
@@ -1360,7 +1375,7 @@ class Database:
 
     def cleanup_old_data(self, event_retention_days: int = 0) -> list[str]:
         """Delete activity older than its retention period. 0 means keep forever.
-        Screenshot rows (screen text), agent sessions, git commits and calendar events count as activity. Returns the image
+        Screenshot rows (screen text), agent sessions, git commits, calendar events and transcripts count as activity. Returns the image
         paths of deleted screenshot rows that still had one, for the caller
         to delete (usually none: images are purged much sooner)."""
         with self._conn() as conn:
@@ -1380,4 +1395,5 @@ class Database:
             # Its delete trigger drops the commits' search entries too.
             conn.execute("DELETE FROM git_commits WHERE committed_at < ?", (cutoff,))
             conn.execute('DELETE FROM calendar_events WHERE "end" < ?', (cutoff,))
+            conn.execute("DELETE FROM transcripts WHERE started_at < ?", (cutoff,))  # triggers clear search
         return images

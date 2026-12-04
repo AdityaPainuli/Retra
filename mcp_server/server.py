@@ -662,6 +662,18 @@ def _event_by_id(event_id: Optional[str]) -> Optional[dict]:
                  if e["event_id"] == event_id), None)
 
 
+def _visible_snippet(transcript_id: str, snippet: str) -> Optional[str]:
+    """The snippet, unless any of it comes from a line `transcript` hides:
+    the blocked words may sit outside the snippet's few tokens."""
+    full = get_db().get_transcript(transcript_id)
+    blocked = [line for line in (full["text"] if full else "").splitlines() if (redact_text(line) or "") != line]
+    plain = snippet.replace(HL_START, "").replace(HL_END, "")
+    pieces = [p.strip() for part in plain.split("…") for p in part.splitlines() if len(p.strip()) >= 3]
+    if any(p in line for p in pieces for line in blocked):
+        return None
+    return redact_highlighted(snippet)
+
+
 @tool("transcripts", "calendar")
 def transcripts(query: Optional[str] = None, since: Optional[str] = None, until: Optional[str] = None,
                 person: Optional[str] = None, limit: int = 10, offset: int = 0) -> dict:
@@ -679,8 +691,10 @@ def transcripts(query: Optional[str] = None, since: Optional[str] = None, until:
     words = re.findall(r"[^\W_]+", query or "")
     match = " ".join(f'"{w}"*' for w in words) if words else None
     out = []
-    for t in get_db().get_transcripts(start, end, MAX_RESULTS, match, marks=(HL_START, HL_END)):
-        event = _event_by_id(t["event_id"])
+    rows = get_db().get_transcripts(start, end, MAX_RESULTS, match, marks=(HL_START, HL_END))
+    events = get_db().get_calendar_events_by_id([t["event_id"] for t in rows])
+    for t in rows:
+        event = events.get(t["event_id"]) if t["event_id"] else None
         if transcript_is_private(t, event):
             continue
         if person:
@@ -694,9 +708,14 @@ def transcripts(query: Optional[str] = None, since: Optional[str] = None, until:
         item = {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
                 "source": t["source"], "url": t["url"], "chars": t["chars"], "meeting": _meeting_brief(event)}
         if t.get("snippet"):
-            item["snippet"] = redact_highlighted(t["snippet"])
+            item["snippet"] = t["snippet"]
         out.append(item)
     out, paging = page(out, offset, limit)
+    for item in out:
+        if item.get("snippet"):
+            item["snippet"] = _visible_snippet(item["id"], item["snippet"])
+            if item["snippet"] is None:
+                del item["snippet"]
     return {"range": f"{start.date().isoformat()} to {(end - timedelta(seconds=1)).date().isoformat()}",
             "query": query, "person_filter": person, "transcripts": out, **paging}
 

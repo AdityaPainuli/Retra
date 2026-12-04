@@ -313,11 +313,12 @@ def cmd_transcripts_sync():
     from capture.transcripts import sync_transcripts
     from config.settings import DB_PATH, get_settings
     from storage.database import Database
-    sources = get_settings().sources.transcripts
+    settings = get_settings()
+    sources = settings.sources.transcripts
     if not sources:
         print("[Retra] No transcript sources: add [[sources.transcripts]] entries to config/settings.toml")
         sys.exit(1)
-    print(f"[Retra] Synced {sync_transcripts(Database(DB_PATH), sources)} transcript(s) "
+    print(f"[Retra] Synced {sync_transcripts(Database(DB_PATH), sources, retention_days=settings.privacy.event_retention_days)} transcript(s) "
           f"from {len(sources)} source(s). Problems, if any, are in the log above.")
 
 
