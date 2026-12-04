@@ -25,8 +25,9 @@ from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
     active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
-    MAX_RESULTS, event_matches, get_db, meeting_view, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
-    redact_highlighted, redact_text, session_is_private, short, timeline, title_breakdown, url_breakdown,
+    HL_END, HL_START, MAX_RESULTS, event_matches, get_db, label, load_spans, meeting_view, minutes, page,
+    parse_day, parse_when, project_breakdown, redact_highlighted, redact_text, session_is_private, short, timeline,
+    title_breakdown, transcript_is_private, url_breakdown, visible_transcript_id,
 )
 from mcp_server import wiki_search
 from mcp_server.status import freshness, status as retra_status
@@ -51,7 +52,8 @@ mcp = MCPServer(
         "and history in the long-term notes, wiki_page to read a note or some of its sections, "
         "and facts for what the wiki holds true about a project or topic, "
         "when it became true and what it replaced (as_of for a past day), and meetings for "
-        "calendar events: who, when, the meeting link (person= for meetings with someone).\n\n"
+        "calendar events: who, when, the meeting link (person= for meetings with someone), "
+        "transcripts to find what was said in meetings and transcript to read one.\n\n"
         "How to use it: start broad (recent_work, coding_sessions), then search, then "
         "fetch detail (day_summary, wiki_page with sections). Wiki facts may carry "
         "a confidence label: say 'unconfirmed' for #watchlist facts and give both sides of "
@@ -621,7 +623,8 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
              query: Optional[str] = None, limit: int = 20, offset: int = 0) -> dict:
     """Calendar events from macOS Calendar, by start time: title, time,
     organizer, attendees (name, email, reply), your reply (`my_status`),
-    meeting link and notes. Default is today; `since`/`until` take
+    meeting link, notes and `transcript_id` (read it with `transcript`)
+    when a transcript was matched. Default is today; `since`/`until` take
     YYYY-MM-DD (until a date means through that day), ISO datetimes,
     'today', 'yesterday' or 'Nd'. Events two weeks either side of today
     are synced. `person` keeps events with an attendee or organizer whose
@@ -635,10 +638,102 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
         end += timedelta(days=1)
     if end <= start:
         return {"error": "until must be after since"}
-    rows = [e for e in get_db().get_calendar_events(start, end) if event_matches(e, person, query)]
-    events, paging = page([meeting_view(e) for e in rows[:MAX_RESULTS]], offset, limit)
+    rows = [e for e in get_db().get_calendar_events(start, end) if event_matches(e, person, query)][:MAX_RESULTS]
+    found = get_db().transcripts_for_events([e["event_id"] for e in rows])
+    events, paging = page([{**meeting_view(e), "transcript_id": visible_transcript_id(e, found.get(e["event_id"]))}
+                           for e in rows], offset, limit)
     return {"range": f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}", "person_filter": person,
             "query": query, "meetings": events, **paging}
+
+
+def _meeting_brief(e: Optional[dict]) -> Optional[dict]:
+    if not e:
+        return None
+    m = meeting_view(e, with_notes=False)
+    return {"title": m["title"], "start": m["start"], "end": m["end"],
+            "attendees": [a.get("name") or a.get("email") for a in m.get("attendees", [])]}
+
+
+def _event_by_id(event_id: Optional[str]) -> Optional[dict]:
+    if not event_id:
+        return None
+    start = datetime.fromisoformat(event_id.rsplit("@", 1)[1])
+    return next((e for e in get_db().get_calendar_events(start, start + timedelta(seconds=1))
+                 if e["event_id"] == event_id), None)
+
+
+def _visible_snippet(transcript_id: str, snippet: str) -> Optional[str]:
+    """The snippet, unless any of it comes from a line `transcript` hides:
+    the blocked words may sit outside the snippet's few tokens."""
+    full = get_db().get_transcript(transcript_id)
+    blocked = [line for line in (full["text"] if full else "").splitlines() if (redact_text(line) or "") != line]
+    plain = snippet.replace(HL_START, "").replace(HL_END, "")
+    pieces = [p.strip() for part in plain.split("…") for p in part.splitlines() if len(p.strip()) >= 3]
+    if any(p in line for p in pieces for line in blocked):
+        return None
+    return redact_highlighted(snippet)
+
+
+@tool("transcripts", "calendar")
+def transcripts(query: Optional[str] = None, since: Optional[str] = None, until: Optional[str] = None,
+                person: Optional[str] = None, limit: int = 10, offset: int = 0) -> dict:
+    """Meeting transcripts (Google Meet transcripts and Gemini notes from
+    connected Drive accounts, and files from transcript folders), newest
+    first: title, when, source, link, size, and the calendar `meeting` it
+    records (title, time, attendees) when matched. With `query`, best match
+    first with a `snippet`; every word must appear, prefixes count.
+    `person` keeps transcripts whose meeting had an attendee whose name or
+    email contains it. `since`/`until` as in meetings (default last 30
+    days). Read one with `transcript`. When `has_more` is true, call again
+    with offset=`next_offset`."""
+    limit = max(1, min(limit, 30))
+    start, end = _session_range(since, until, 30)
+    words = re.findall(r"[^\W_]+", query or "")
+    match = " ".join(f'"{w}"*' for w in words) if words else None
+    out = []
+    rows = get_db().get_transcripts(start, end, MAX_RESULTS, match, marks=(HL_START, HL_END))
+    events = get_db().get_calendar_events_by_id([t["event_id"] for t in rows])
+    for t in rows:
+        event = events.get(t["event_id"]) if t["event_id"] else None
+        if transcript_is_private(t, event):
+            continue
+        if person:
+            if not event:
+                continue
+            p = person.lower()
+            people = json.loads(event.get("attendees") or "[]") + (
+                [json.loads(event["organizer"])] if event.get("organizer") else [])
+            if not any(p in (a.get("name") or "").lower() or p in (a.get("email") or "").lower() for a in people):
+                continue
+        item = {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
+                "source": t["source"], "url": t["url"], "chars": t["chars"], "meeting": _meeting_brief(event)}
+        if t.get("snippet"):
+            item["snippet"] = t["snippet"]
+        out.append(item)
+    out, paging = page(out, offset, limit)
+    for item in out:
+        if item.get("snippet"):
+            item["snippet"] = _visible_snippet(item["id"], item["snippet"])
+            if item["snippet"] is None:
+                del item["snippet"]
+    return {"range": f"{start.date().isoformat()} to {(end - timedelta(seconds=1)).date().isoformat()}",
+            "query": query, "person_filter": person, "transcripts": out, **paging}
+
+
+@tool("transcripts", "calendar")
+def transcript(transcript_id: str, offset: int = 0) -> dict:
+    """One meeting transcript's text, in pages of 12000 characters
+    (`next_offset` when more is left), with the calendar `meeting` it
+    records. `transcript_id` is an `id` from `transcripts` or a meeting's
+    `transcript_id`."""
+    t = get_db().get_transcript(transcript_id)
+    event = _event_by_id(t["event_id"]) if t else None
+    if t is None or transcript_is_private(t, event):
+        return {"error": f"no transcript {transcript_id!r}; find ids with `transcripts`"}
+    text = redact_text(t["text"]) or ""
+    return {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
+            "source": t["source"], "url": t["url"], "meeting": _meeting_brief(event),
+            "chars": len(text), **_clip(text, max(0, offset))}
 
 
 @tool("commits")

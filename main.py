@@ -24,6 +24,9 @@ Usage:
     python main.py mcp         Run the read-only MCP server (stdio) for local agents
     python main.py mcp-usage   Show how often agents called the MCP server, per week
     python main.py calendar-access  Ask macOS for calendar access and sync events once
+    python main.py drive-connect     Connect a Google account's Drive for meeting transcripts (repeat per account)
+    python main.py drive-disconnect <email>  Forget a connected Google account
+    python main.py transcripts-sync  Read transcripts from every configured source now
     python main.py brief [--hook]  Print the session-start brief for this folder (--hook: read a Claude Code hook's JSON from stdin)
     python main.py wiki-eval [--pages N]  Check sampled wiki claims against the raw records
     python main.py agent-eval [--model M] [--runs N]  Score an agent's answers with and without Retra
@@ -287,6 +290,36 @@ def cmd_calendar_access():
     except CalendarError as e:
         print(f"[Retra] Calendar: {e}")
         sys.exit(1)
+
+
+def cmd_drive_connect():
+    from capture.google_drive import DriveError, accounts, connect
+    try:
+        email = connect()
+    except DriveError as e:
+        print(f"[Retra] Not connected: {e}")
+        sys.exit(1)
+    print(f"[Retra] Connected {email}. Connected accounts: {', '.join(accounts())}")
+    print("Add it to config/settings.toml to read its transcripts:\n")
+    print(f'[[sources.transcripts]]\nkind = "google_drive"\naccount = "{email}"')
+
+
+def cmd_drive_disconnect(email: str):
+    from capture.google_drive import disconnect
+    print(f"[Retra] Removed {email}" if disconnect(email) else f"[Retra] {email} wasn't connected")
+
+
+def cmd_transcripts_sync():
+    from capture.transcripts import sync_transcripts
+    from config.settings import DB_PATH, get_settings
+    from storage.database import Database
+    settings = get_settings()
+    sources = settings.sources.transcripts
+    if not sources:
+        print("[Retra] No transcript sources: add [[sources.transcripts]] entries to config/settings.toml")
+        sys.exit(1)
+    print(f"[Retra] Synced {sync_transcripts(Database(DB_PATH), sources, retention_days=settings.privacy.event_retention_days)} transcript(s) "
+          f"from {len(sources)} source(s). Problems, if any, are in the log above.")
 
 
 def cmd_mcp_usage():
@@ -555,6 +588,9 @@ COMMANDS = {
     "mcp-usage": cmd_mcp_usage,
     "brief": cmd_brief,
     "calendar-access": cmd_calendar_access,
+    "drive-connect": cmd_drive_connect,
+    "drive-disconnect": cmd_drive_disconnect,
+    "transcripts-sync": cmd_transcripts_sync,
     "wiki-eval": cmd_wiki_eval,
     "agent-eval": cmd_agent_eval,
     "install": cmd_install,
@@ -577,6 +613,11 @@ def main():
     # Pass extra args to commands that accept them
     if command in ("compile", "wiki-eval", "agent-eval", "brief"):
         COMMANDS[command](*sys.argv[2:])
+    elif command == "drive-disconnect":
+        if len(sys.argv) < 3:
+            print("Usage: python main.py drive-disconnect <email>")
+            sys.exit(1)
+        cmd_drive_disconnect(sys.argv[2])
     elif command in ("journal", "wiki-diff") and len(sys.argv) > 2:
         COMMANDS[command](sys.argv[2])
     elif command == "install" and len(sys.argv) > 2:

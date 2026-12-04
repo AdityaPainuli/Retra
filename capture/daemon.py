@@ -32,6 +32,7 @@ from capture.screen_text import ocr_screenshot, process_backlog
 from capture.claude_sessions import sync_sessions
 from capture.calendar import sync_calendar
 from capture.git_commits import sync_commits
+from capture.transcripts import sync_transcripts
 from capture.idle_detector import is_user_idle
 from storage.database import Database
 from storage.models import WindowEvent, Screenshot
@@ -168,7 +169,8 @@ class CaptureDaemon:
 
     def _maybe_sync_sources(self):
         sources = self.settings.sources
-        if not (sources.claude_code or sources.git_commits or sources.calendar) or self._sources_running.is_set():
+        if not (sources.claude_code or sources.git_commits or sources.calendar or sources.transcripts) \
+                or self._sources_running.is_set():
             return
         if time.time() - self._last_sources_sync < SOURCES_SYNC_INTERVAL:
             return
@@ -201,6 +203,15 @@ class CaptureDaemon:
                     sync_calendar(self.db, retention_days=retention)
                 except Exception as e:
                     log.warning(f"Calendar sync failed: {e}")
+            # After the calendar: transcripts are matched to its events.
+            if sources.transcripts:
+                try:
+                    saved = sync_transcripts(self.db, sources.transcripts, should_stop=lambda: not self.running,
+                                             retention_days=retention)
+                    if saved:
+                        log.info(f"Synced {saved} meeting transcript(s)")
+                except Exception as e:
+                    log.warning(f"Transcript sync failed: {e}")
         finally:
             self._sources_running.clear()
 

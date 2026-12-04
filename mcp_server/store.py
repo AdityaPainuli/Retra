@@ -369,6 +369,22 @@ def meeting_view(e: dict, with_notes: bool = True) -> dict:
     return out
 
 
+def transcript_is_private(t: dict, event: Optional[dict] = None) -> bool:
+    """A transcript whose source, id (a folder file's path under its root),
+    title, file name or link matches the blocklist, or whose matched meeting
+    is private. A matched meeting that's gone (deleted, or purged) counts as
+    private until the transcript is matched again: it may have been blocked."""
+    hay = " ".join(str(t.get(k) or "") for k in ("source", "id", "title", "file_name", "url"))
+    if redact_text(hay) != hay:
+        return True
+    return event_is_private(event) if event else bool(t.get("event_id"))
+
+
+def visible_transcript_id(event: dict, t: Optional[dict]) -> Optional[str]:
+    """The transcript id to show on a meeting, if both are visible."""
+    return t["id"] if t and not transcript_is_private(t, event) else None
+
+
 def db_path() -> Path:
     return Path(os.environ.get("RETRA_DB_PATH") or DB_PATH)
 

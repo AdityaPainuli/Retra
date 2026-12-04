@@ -363,6 +363,47 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start);
             """)
 
+            # Meeting transcripts (capture/transcripts.py) from Drive accounts
+            # and folders, each matched to the calendar event it records.
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS transcripts (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    url TEXT,
+                    started_at TEXT NOT NULL,
+                    created TEXT NOT NULL,
+                    modified TEXT NOT NULL,
+                    event_id TEXT,
+                    text TEXT NOT NULL,
+                    synced_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_transcripts_started ON transcripts(started_at);
+                -- Per-source time of the newest file seen by the last complete scan.
+                CREATE TABLE IF NOT EXISTS transcript_cursors (
+                    source TEXT PRIMARY KEY,
+                    synced_until TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_transcripts_event ON transcripts(event_id);
+                CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(
+                    title, text, content='transcripts', content_rowid='rowid'
+                );
+                CREATE TRIGGER IF NOT EXISTS transcripts_fts_ai AFTER INSERT ON transcripts BEGIN
+                    INSERT INTO transcripts_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS transcripts_fts_ad AFTER DELETE ON transcripts BEGIN
+                    INSERT INTO transcripts_fts(transcripts_fts, rowid, title, text)
+                    VALUES ('delete', old.rowid, old.title, old.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS transcripts_fts_au AFTER UPDATE ON transcripts BEGIN
+                    INSERT INTO transcripts_fts(transcripts_fts, rowid, title, text)
+                    VALUES ('delete', old.rowid, old.title, old.text);
+                    INSERT INTO transcripts_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+                END;
+            """)
+
             # Wiki claims (export/claims.py): one row per statement a wiki page
             # makes, with the retra:// records it cites. Never edited in place:
             # a revision is a new row and the old one gets superseded_by, so the
@@ -892,6 +933,108 @@ class Database:
             return []  # read-only store on a database from before calendar sync
         return [dict(r) for r in rows]
 
+    def get_calendar_events_by_id(self, event_ids: list[str]) -> dict[str, dict]:
+        ids = list(dict.fromkeys(i for i in event_ids if i))
+        out: dict[str, dict] = {}
+        try:
+            with self._conn() as conn:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    for r in conn.execute(f"SELECT * FROM calendar_events WHERE event_id IN "
+                                          f"({', '.join('?' * len(chunk))})", chunk):
+                        out[r["event_id"]] = dict(r)
+        except sqlite3.OperationalError:
+            pass
+        return out
+
+    # ── Transcripts ───────────────────────────────────────────────
+
+    def save_transcript(self, t: dict):
+        """Insert or update one transcript, keeping its rowid (and FTS row)."""
+        cols = list(t)
+        with self._conn() as conn:
+            conn.execute(
+                f"INSERT INTO transcripts ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+                f"ON CONFLICT(id) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in cols if c != 'id')}",
+                tuple(t[c] for c in cols),
+            )
+
+    def transcript_cursor(self, source: str) -> Optional[datetime]:
+        with self._conn() as conn:
+            r = conn.execute("SELECT synced_until FROM transcript_cursors WHERE source = ?", (source,)).fetchone()
+        return datetime.fromisoformat(r[0]) if r else None
+
+    def set_transcript_cursor(self, source: str, until: datetime):
+        with self._conn() as conn:
+            conn.execute("INSERT INTO transcript_cursors (source, synced_until) VALUES (?, ?) "
+                         "ON CONFLICT(source) DO UPDATE SET synced_until = excluded.synced_until",
+                         (source, until.isoformat()))
+
+    def transcript_modified(self, transcript_id: str) -> Optional[str]:
+        with self._conn() as conn:
+            r = conn.execute("SELECT modified FROM transcripts WHERE id = ?", (transcript_id,)).fetchone()
+        return r[0] if r else None
+
+    def unmatched_transcripts(self, since: datetime) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT t.id, t.title, t.file_name, t.created FROM transcripts t "
+                "LEFT JOIN calendar_events e ON e.event_id = t.event_id "
+                "WHERE (t.event_id IS NULL OR e.event_id IS NULL) AND t.started_at >= ?",
+                (since.isoformat(),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_transcript_event(self, transcript_id: str, event_id: str):
+        with self._conn() as conn:
+            conn.execute("UPDATE transcripts SET event_id = ? WHERE id = ?", (event_id, transcript_id))
+
+    _TRANSCRIPT_COLS = ("t.id, t.source, t.title, t.file_name, t.url, t.started_at, t.event_id, "
+                        "length(t.text) AS chars")
+
+    def get_transcripts(self, start: datetime, end: datetime, limit: int,
+                        match: Optional[str] = None, marks: tuple[str, str] = ("[", "]")) -> list[dict]:
+        """Transcripts that started in [start, end), newest first, or best
+        match first with `match` (an FTS5 query) and a snippet whose hits
+        are wrapped in `marks`."""
+        try:
+            with self._conn() as conn:
+                if match:
+                    rows = conn.execute(
+                        f"SELECT {self._TRANSCRIPT_COLS}, snippet(transcripts_fts, 1, ?, ?, ' … ', 24) AS snippet "
+                        "FROM transcripts_fts f JOIN transcripts t ON t.rowid = f.rowid "
+                        "WHERE transcripts_fts MATCH ? AND t.started_at >= ? AND t.started_at < ? "
+                        "ORDER BY bm25(transcripts_fts) LIMIT ?",
+                        (*marks, match, start.isoformat(), end.isoformat(), limit)).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT {self._TRANSCRIPT_COLS} FROM transcripts t "
+                        "WHERE t.started_at >= ? AND t.started_at < ? ORDER BY t.started_at DESC LIMIT ?",
+                        (start.isoformat(), end.isoformat(), limit)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def get_transcript(self, transcript_id: str) -> Optional[dict]:
+        try:
+            with self._conn() as conn:
+                r = conn.execute("SELECT * FROM transcripts WHERE id = ?", (transcript_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return dict(r) if r else None
+
+    def transcripts_for_events(self, event_ids: list[str]) -> dict[str, dict]:
+        """The latest transcript (id, source, title, file name) of each event."""
+        if not event_ids:
+            return {}
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT event_id, id, source, title, file_name FROM transcripts "
+                    f"WHERE event_id IN ({', '.join('?' * len(event_ids))}) ORDER BY modified", event_ids).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {r["event_id"]: dict(r) for r in rows}
+
     # ── Daily Summaries ───────────────────────────────────────────
 
     def compute_daily_summary(self, target_date: date) -> DailySummary:
@@ -1232,7 +1375,7 @@ class Database:
 
     def cleanup_old_data(self, event_retention_days: int = 0) -> list[str]:
         """Delete activity older than its retention period. 0 means keep forever.
-        Screenshot rows (screen text), agent sessions, git commits and calendar events count as activity. Returns the image
+        Screenshot rows (screen text), agent sessions, git commits, calendar events and transcripts count as activity. Returns the image
         paths of deleted screenshot rows that still had one, for the caller
         to delete (usually none: images are purged much sooner)."""
         with self._conn() as conn:
@@ -1252,4 +1395,5 @@ class Database:
             # Its delete trigger drops the commits' search entries too.
             conn.execute("DELETE FROM git_commits WHERE committed_at < ?", (cutoff,))
             conn.execute('DELETE FROM calendar_events WHERE "end" < ?', (cutoff,))
+            conn.execute("DELETE FROM transcripts WHERE started_at < ?", (cutoff,))  # triggers clear search
         return images
