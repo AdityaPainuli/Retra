@@ -20,7 +20,7 @@ from typing import Optional
 
 from mcp_server.status import status as retra_status
 from mcp_server.store import (
-    MAX_RESULTS, commit_is_private, get_db, load_spans, project_breakdown, redact_text,
+    MAX_RESULTS, commit_is_private, get_db, load_spans, meeting_view, project_breakdown, redact_text,
     session_is_private, short,
 )
 from mcp_server.usage import BRIEF_TOOL, log_call
@@ -31,6 +31,8 @@ MAX_PROJECT_SESSIONS = 3
 MAX_OTHER_SESSIONS = 5
 MAX_COMMITS = 5
 MAX_CHARS = 4000
+MAX_MEETINGS = 8
+MAX_NAMES = 4
 
 
 def _start_of(d: date) -> datetime:
@@ -88,6 +90,23 @@ def _projects_line(d: date, end: datetime) -> Optional[str]:
     return ", ".join(f"{p['project']} {p['minutes']:.0f}m" for p in rows)
 
 
+def _meetings_section(today: date, now: datetime) -> list[str]:
+    """Today's meetings that aren't all-day or declined, marked done, now or next."""
+    events = [meeting_view(e, with_notes=False)
+              for e in get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))]
+    events = [e for e in events if not e.get("all_day") and e.get("my_status") != "declined"]
+    if not events:
+        return []
+    lines = ["\n## Meetings today"]
+    stamp = now.strftime("%Y-%m-%d %H:%M")
+    for e in events[:MAX_MEETINGS]:
+        when = "done" if e["end"] <= stamp else ("now" if e["start"] <= stamp else "next")
+        names = [a.get("name") or a.get("email") for a in e.get("attendees", [])]
+        people = ", ".join(n for n in names[:MAX_NAMES] if n) + (f" +{len(names) - MAX_NAMES}" if len(names) > MAX_NAMES else "")
+        lines.append(f"- {e['start'][11:]}-{e['end'][11:]} ({when}) {e['title']}" + (f" with {people}" if people else ""))
+    return lines
+
+
 def build(cwd: Optional[str] = None, exclude_session: Optional[str] = None,
           now: Optional[datetime] = None) -> str:
     """The brief as markdown. `cwd` is the folder the agent session opened in."""
@@ -96,11 +115,12 @@ def build(cwd: Optional[str] = None, exclude_session: Optional[str] = None,
     db = get_db()
     out = [f"# Retra brief ({now:%a %Y-%m-%d %H:%M})",
            "Context from Retra, the user's local work memory. Use it to pick up where they left off; "
-           "ask the Retra MCP tools (coding_sessions, day_summary, commits, search_screen_text) for more."]
+           "ask the Retra MCP tools (coding_sessions, day_summary, meetings, commits, search_screen_text) for more."]
 
     st = retra_status()
     for w in st.get("warnings", []):
         out.append(f"Warning: {w}")
+    out += _meetings_section(today, now)
 
     try:
         sessions = db.get_agent_sessions(_start_of(today - timedelta(days=SESSION_DAYS)),

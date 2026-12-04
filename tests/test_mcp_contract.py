@@ -126,6 +126,7 @@ SMOKE_CALLS = {
     "search_wiki": {"query": "retra"},
     "wiki_page": {"name": "retra"},
     "facts": {"subject": "retra"},
+    "meetings": {},
 }
 
 

@@ -23,6 +23,7 @@ Usage:
     python main.py backfill    Compile all existing daily notes into wiki
     python main.py mcp         Run the read-only MCP server (stdio) for local agents
     python main.py mcp-usage   Show how often agents called the MCP server, per week
+    python main.py calendar-access  Ask macOS for calendar access and sync events once
     python main.py brief [--hook]  Print the session-start brief for this folder (--hook: read a Claude Code hook's JSON from stdin)
     python main.py wiki-eval [--pages N]  Check sampled wiki claims against the raw records
     python main.py agent-eval [--model M] [--runs N]  Score an agent's answers with and without Retra
@@ -268,6 +269,24 @@ def cmd_brief(*args: str):
         text = brief.build(os.getcwd())
     if text:
         print(text)
+
+
+def cmd_calendar_access():
+    from capture.calendar import CalendarError, request_access, sync_calendar
+    from storage.database import Database
+    from config.settings import DB_PATH
+    try:
+        state = request_access()
+        if state != "granted":
+            print(f"[Retra] Calendar access: {state}. Allow retra-calendar in System Settings > "
+                  "Privacy & Security > Calendars, then run this again.")
+            sys.exit(1)
+        from config.settings import get_settings
+        synced = sync_calendar(Database(DB_PATH), retention_days=get_settings().privacy.event_retention_days)
+        print(f"[Retra] Calendar access granted. Synced {synced} event(s).")
+    except CalendarError as e:
+        print(f"[Retra] Calendar: {e}")
+        sys.exit(1)
 
 
 def cmd_mcp_usage():
@@ -535,6 +554,7 @@ COMMANDS = {
     "mcp": cmd_mcp,
     "mcp-usage": cmd_mcp_usage,
     "brief": cmd_brief,
+    "calendar-access": cmd_calendar_access,
     "wiki-eval": cmd_wiki_eval,
     "agent-eval": cmd_agent_eval,
     "install": cmd_install,

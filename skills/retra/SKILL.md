@@ -46,7 +46,7 @@ Time per project and category, top windows and URLs, and active hours.
 - `project`: limit to one project
 
 ### day_summary
-Focus stats, projects, top titles, a timeline of 5+ minute blocks, the Claude Code sessions with turns that day, and the AI reflection for one day. Each session in `coding_sessions` has its turn times and prompt count that day, a few `earlier_recaps`, `last_recap` (where it stood at the day's end) and `last_reply` (the assistant's last answer that day, often the next steps). `commits` lists that day's commit subjects. Stats and timeline are live. The reflection is a snapshot: `ai_summary_written_at` says when, `ai_summary_stats` holds the numbers it was written from. When `ai_summary_note` is set those differ from the live `stats`, so quote `stats`, not the reflection's numbers.
+Focus stats, projects, top titles, a timeline of 5+ minute blocks, the Claude Code sessions with turns that day, that day's `meetings` (no notes), and the AI reflection for one day. Each session in `coding_sessions` has its turn times and prompt count that day, a few `earlier_recaps`, `last_recap` (where it stood at the day's end) and `last_reply` (the assistant's last answer that day, often the next steps). `commits` lists that day's commit subjects. Stats and timeline are live. The reflection is a snapshot: `ai_summary_written_at` says when, `ai_summary_stats` holds the numbers it was written from. When `ai_summary_note` is set those differ from the live `stats`, so quote `stats`, not the reflection's numbers.
 - `day`: `YYYY-MM-DD`, `today` or `yesterday` (default `today`)
 
 ### search_activity
@@ -102,6 +102,14 @@ A page from the compiled wiki. With no name, returns the index. A page too long 
 - `name`: page title (`retra`) or relative path (`projects/retra`)
 - `sections`: return only these H2/H3 sections, whole, every occurrence of a repeated heading (`["Notes"]`, `["2026-11-10"]`). Unknown names come back in `missing`, with the page's `available` headings
 - `offset` (default 0): content over 12000 characters is cut and carries `next_offset`; call again with `offset=next_offset` for the rest
+
+### meetings
+Calendar events from macOS Calendar, by start time: title, `start`/`end`, `organizer`, `attendees` (name, email, `status`: accepted, declined, tentative, pending), `my_status` (your reply), `join_url` and `notes`. Events two weeks either side of today are synced; a blocked event shows only its time. Use it for "what's on today", "when did I last meet X" (`person=X, since="30d"`) and to find who was in a meeting before searching what was said.
+- `since`, `until`: as in search_activity (default today; `until` as a date means through that day)
+- `person`: part of an attendee's or the organizer's name or email
+- `query`: part of the title or notes
+- `limit` (default 20, max 50)
+- `offset` (default 0): where the page starts, from `next_offset`
 
 ### facts
 Facts the wiki holds about a project, person or topic, newest first. Each has `valid_from` (the day it became true), `confidence`, the `evidence` it cites (`status` is `ok`, `changed` since the fact was written, or `gone`), and `replaced`: earlier values with the day each stopped holding. Use it for "what did I decide about X, and did it change?". `confidence` is `confirmed` (seen on 2+ days or in 2+ kinds of record), `source-backed` (one session or day), `watchlist` (only a window title or screen text, once: say "unconfirmed") or `contested` (records disagree: give both sides). Evidence that is `changed` or `gone` means the fact may be out of date; check the raw tools.
