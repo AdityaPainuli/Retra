@@ -80,10 +80,11 @@ def test_folder_formats_are_read_as_plain_text(tmp_path):
 def test_many_sources_sync_and_match_their_meetings(db, tmp_path):
     folder = tmp_path / "zoom"
     folder.mkdir()
-    f = folder / "Hiring sync.txt"
+    # The time in the name, not the file's creation date (which a test can't set).
+    f = folder / "Hiring sync 2026-11-05 15:00.txt"
     f.write_text("Tino: we hire two engineers. api_key=sk-ant-abcdefghijklmnopqrstuvwxyz0123")
     _touch(f, at(15, 40))
-    work = FakeDrive([drive_file("w1", "Pricing review - 2026/11/05 10:00 GMT+05:30 - Transcript", at(11, 5),
+    work = FakeDrive([drive_file("w1", "Pricing review - 2026/11/05 10:00 - Transcript", at(11, 5),
                                  "Pietro: deck by Friday")])
     personal = FakeDrive([drive_file("p1", "Notes by Gemini", at(20), "Weekend plans")])
     drives = {"me@work.com": work, "me@gmail.com": personal}
@@ -146,6 +147,63 @@ def test_title_breaks_a_tie_between_meetings_at_the_same_time(tmp_path):
     assert transcripts.match_event(db, "Pricing review", at(10), at(11)) == f"y@{at(10).isoformat()}"
 
 
+def test_a_meeting_is_found_from_when_the_file_was_created(db):
+    assert transcripts.match_event(db, "notes", None, at(15, 40)) == f"b@{at(15).isoformat()}"
+
+
+def test_a_zoned_name_time_becomes_local_time():
+    from datetime import timezone
+    expected = datetime(2026, 11, 5, 10, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))) \
+        .astimezone().replace(tzinfo=None)
+    assert transcripts.name_time("Standup - 2026/11/05 10:00 GMT+05:30 - Transcript") == expected
+    assert transcripts.name_time("Standup - 2026/11/05 10:00 - Transcript") == at(10)
+    assert transcripts._title("Standup - 2026/11/05 10:00 GMT+05:30 - Transcript") == "Standup"
+
+
+def test_a_relative_folder_path_works(db, tmp_path, monkeypatch):
+    (tmp_path / "rel").mkdir()
+    (tmp_path / "rel" / "a.txt").write_text("hello")
+    monkeypatch.chdir(tmp_path)
+    assert transcripts.sync_transcripts(db, [{"kind": "folder", "path": "rel"}]) == 1
+
+
+def test_an_interrupted_drive_scan_keeps_the_old_cursor(db):
+    files = [drive_file("new", "A - Transcript", at(12), "new"), drive_file("old", "B - Transcript", at(9), "old")]
+    work = FakeDrive(files)
+    seen = []
+
+    def stop():
+        return len(seen) >= 1
+    orig = work.text
+    work.text = lambda f: seen.append(f["id"]) or orig(f)
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], should_stop=stop,
+                                 drive_factory=lambda a: work)
+    assert db.transcript_cursor("drive:w") is None
+    assert transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}],
+                                        drive_factory=lambda a: work) == 1
+    assert db.get_transcript("drive:w#old") and db.transcript_cursor("drive:w") is not None
+
+
+def test_an_edit_within_the_same_second_is_picked_up(db, tmp_path):
+    folder = tmp_path / "n"
+    folder.mkdir()
+    f = folder / "a.txt"
+    f.write_text("one")
+    os.utime(f, (1_700_000_000.1, 1_700_000_000.1))
+    transcripts.sync_transcripts(db, [{"kind": "folder", "path": str(folder)}])
+    f.write_text("two")
+    os.utime(f, (1_700_000_000.6, 1_700_000_000.6))
+    assert transcripts.sync_transcripts(db, [{"kind": "folder", "path": str(folder)}]) == 1
+
+
+def test_a_moved_meeting_is_matched_again(db):
+    work = FakeDrive([drive_file("w1", "Pricing review - 2026/11/05 10:00 - Transcript", at(11), "x")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], drive_factory=lambda a: work)
+    db.replace_calendar_events(at(0), at(23, 59), [event("a", "Pricing review", at(10, 15), at(11))])
+    transcripts.rematch(db, days=10_000)
+    assert db.get_transcript("drive:w#w1")["event_id"] == f"a@{at(10, 15).isoformat()}"
+
+
 def test_unknown_kind_is_reported():
     with pytest.raises(ValueError):
         transcripts.source_key({"kind": "dropbox"})
@@ -192,3 +250,38 @@ def test_agents_find_read_and_link_transcripts(retra, tmp_path):
 
     meeting = _call(retra, "meetings", {"since": day, "until": day})["meetings"][0]
     assert meeting["transcript_id"] == "drive:w#w1"
+
+
+def test_unmatched_transcripts_dont_break_the_person_filter(retra):
+    db = Database(os.environ["RETRA_DB_PATH"])
+    work = FakeDrive([drive_file("w1", "Loose notes - Transcript", at(11), "hello")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], drive_factory=lambda a: work)
+    day = DAY.isoformat()
+    assert _call(retra, "transcripts", {"person": "pietro", "since": day, "until": day})["transcripts"] == []
+
+
+def test_private_meetings_and_sources_hide_their_transcripts(retra):
+    db = Database(os.environ["RETRA_DB_PATH"])
+    db.replace_calendar_events(at(0), at(23, 59), [event("a", "chase.com review", at(10), at(11)),
+                                                   event("b", "Pricing review", at(14), at(15))])
+    blocked_meeting = FakeDrive([drive_file("w1", "Weekly - 2026/11/05 10:00 - Transcript", at(11), "balance talk")])
+    blocked_source = FakeDrive([drive_file("w2", "Pricing review - 2026/11/05 14:00 - Transcript", at(15), "deck")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}],
+                                 drive_factory=lambda a: blocked_meeting)
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "me@chase.com"}],
+                                 drive_factory=lambda a: blocked_source)
+    day = DAY.isoformat()
+
+    assert _call(retra, "transcripts", {"since": day, "until": day})["transcripts"] == []
+    assert "error" in _call(retra, "transcript", {"transcript_id": "drive:w#w1"})
+    meetings = _call(retra, "meetings", {"since": day, "until": day})["meetings"]
+    assert all(m.get("transcript_id") is None for m in meetings)
+
+
+def test_a_search_hit_on_a_blocked_word_stays_hidden(retra):
+    db = Database(os.environ["RETRA_DB_PATH"])
+    work = FakeDrive([drive_file("w1", "Notes - Transcript", at(11), "open chase.com to pay\nship the deck")])
+    transcripts.sync_transcripts(db, [{"kind": "google_drive", "account": "w"}], drive_factory=lambda a: work)
+    day = DAY.isoformat()
+    hits = _call(retra, "transcripts", {"query": "chase", "since": day, "until": day})["transcripts"]
+    assert all("chase" not in h.get("snippet", "") for h in hits)

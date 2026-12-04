@@ -25,8 +25,9 @@ from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
     active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
-    MAX_RESULTS, event_matches, get_db, meeting_view, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
-    redact_highlighted, redact_text, session_is_private, short, timeline, title_breakdown, url_breakdown,
+    HL_END, HL_START, MAX_RESULTS, event_matches, get_db, label, load_spans, meeting_view, minutes, page,
+    parse_day, parse_when, project_breakdown, redact_highlighted, redact_text, session_is_private, short, timeline,
+    title_breakdown, transcript_is_private, url_breakdown, visible_transcript_id,
 )
 from mcp_server import wiki_search
 from mcp_server.status import freshness, status as retra_status
@@ -638,9 +639,9 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
     if end <= start:
         return {"error": "until must be after since"}
     rows = [e for e in get_db().get_calendar_events(start, end) if event_matches(e, person, query)][:MAX_RESULTS]
-    ids = get_db().transcript_ids_for_events([e["event_id"] for e in rows])
-    events, paging = page([{**meeting_view(e), "transcript_id": ids.get(e["event_id"])} for e in rows],
-                          offset, limit)
+    found = get_db().transcripts_for_events([e["event_id"] for e in rows])
+    events, paging = page([{**meeting_view(e), "transcript_id": visible_transcript_id(e, found.get(e["event_id"]))}
+                           for e in rows], offset, limit)
     return {"range": f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}", "person_filter": person,
             "query": query, "meetings": events, **paging}
 
@@ -661,11 +662,6 @@ def _event_by_id(event_id: Optional[str]) -> Optional[dict]:
                  if e["event_id"] == event_id), None)
 
 
-def _transcript_private(t: dict) -> bool:
-    hay = " ".join(str(t.get(k) or "") for k in ("title", "source"))
-    return redact_text(hay) != hay
-
-
 @tool("transcripts", "calendar")
 def transcripts(query: Optional[str] = None, since: Optional[str] = None, until: Optional[str] = None,
                 person: Optional[str] = None, limit: int = 10, offset: int = 0) -> dict:
@@ -682,16 +678,18 @@ def transcripts(query: Optional[str] = None, since: Optional[str] = None, until:
     start, end = _session_range(since, until, 30)
     words = re.findall(r"[^\W_]+", query or "")
     match = " ".join(f'"{w}"*' for w in words) if words else None
-    rows = [t for t in get_db().get_transcripts(start, end, MAX_RESULTS, match) if not _transcript_private(t)]
     out = []
-    for t in rows:
+    for t in get_db().get_transcripts(start, end, MAX_RESULTS, match, marks=(HL_START, HL_END)):
         event = _event_by_id(t["event_id"])
+        if transcript_is_private(t, event):
+            continue
         if person:
+            if not event:
+                continue
             p = person.lower()
-            people = json.loads(event.get("attendees") or "[]") + ([json.loads(event["organizer"])]
-                                                                   if event and event.get("organizer") else [])
-            if not event or not any(p in (a.get("name") or "").lower() or p in (a.get("email") or "").lower()
-                                    for a in people):
+            people = json.loads(event.get("attendees") or "[]") + (
+                [json.loads(event["organizer"])] if event.get("organizer") else [])
+            if not any(p in (a.get("name") or "").lower() or p in (a.get("email") or "").lower() for a in people):
                 continue
         item = {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
                 "source": t["source"], "url": t["url"], "chars": t["chars"], "meeting": _meeting_brief(event)}
@@ -710,11 +708,12 @@ def transcript(transcript_id: str, offset: int = 0) -> dict:
     records. `transcript_id` is an `id` from `transcripts` or a meeting's
     `transcript_id`."""
     t = get_db().get_transcript(transcript_id)
-    if t is None or _transcript_private(t):
+    event = _event_by_id(t["event_id"]) if t else None
+    if t is None or transcript_is_private(t, event):
         return {"error": f"no transcript {transcript_id!r}; find ids with `transcripts`"}
     text = redact_text(t["text"]) or ""
     return {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
-            "source": t["source"], "url": t["url"], "meeting": _meeting_brief(_event_by_id(t["event_id"])),
+            "source": t["source"], "url": t["url"], "meeting": _meeting_brief(event),
             "chars": len(text), **_clip(text, max(0, offset))}
 
 

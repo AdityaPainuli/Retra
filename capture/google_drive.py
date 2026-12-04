@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import secrets
+import tempfile
 import threading
 import time
 import urllib.error
@@ -69,10 +70,15 @@ def _load_tokens(path: Optional[Path] = None) -> dict:
 def _save_tokens(tokens: dict, path: Optional[Path] = None):
     path = path or TOKENS_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(tokens, indent=2))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    # mkstemp creates the file 0600, so tokens are never readable by others.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(tokens, indent=2))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def accounts(path: Optional[Path] = None) -> list[str]:

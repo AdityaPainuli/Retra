@@ -21,6 +21,7 @@ from typing import Optional
 from mcp_server.status import status as retra_status
 from mcp_server.store import (
     MAX_RESULTS, commit_is_private, get_db, load_spans, meeting_view, project_breakdown, redact_text,
+    visible_transcript_id,
     session_is_private, short,
 )
 from mcp_server.usage import BRIEF_TOOL, log_call
@@ -93,8 +94,9 @@ def _projects_line(d: date, end: datetime) -> Optional[str]:
 def _meetings_section(today: date, now: datetime) -> list[str]:
     """Today's meetings that aren't all-day or declined, marked done, now or next."""
     rows = get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))
-    transcripts = get_db().transcript_ids_for_events([r["event_id"] for r in rows])
-    events = [{**meeting_view(r, with_notes=False), "transcript_id": transcripts.get(r["event_id"])} for r in rows]
+    found = get_db().transcripts_for_events([r["event_id"] for r in rows])
+    events = [{**meeting_view(r, with_notes=False), "transcript_id": visible_transcript_id(r, found.get(r["event_id"]))}
+              for r in rows]
     events = [e for e in events if not e.get("all_day") and e.get("my_status") != "declined"]
     if not events:
         return []

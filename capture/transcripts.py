@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import re
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 from xml.etree import ElementTree
@@ -42,7 +42,8 @@ FIRST_SYNC_DAYS = 90
 NAMED_TIME_SLACK = timedelta(minutes=30)
 CREATED_AFTER_START = timedelta(hours=4)
 
-_NAME_TIME_RE = re.compile(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[ T_]+(\d{1,2})[:.h](\d{2}))?")
+_NAME_TIME_RE = re.compile(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[ T_]+(\d{1,2})[:.h](\d{2}))?"
+                           r"(?:\s*(?:GMT|UTC)\s*([+-])(\d{1,2}):?(\d{2})?|\s*(?:GMT|UTC)\b)?")
 _CUE_TIME_RE = re.compile(r"^\s*(\d+\s*$|[\d:.,]+\s*-->\s*[\d:.,]+.*$|WEBVTT.*$|NOTE\b.*$)")
 _WORD_RE = re.compile(r"[a-z0-9]{3,}")
 
@@ -70,15 +71,20 @@ def file_text(path: Path) -> str:
 
 def name_time(name: str) -> Optional[datetime]:
     """A date (and time) written in a file name, e.g. Meet's
-    'Standup - 2026/12/04 10:00 GMT+05:30 - Transcript'."""
+    'Standup - 2026/12/04 10:00 GMT+05:30 - Transcript', in local time. A
+    time with a GMT/UTC offset is converted; one without is taken as local."""
     m = _NAME_TIME_RE.search(name)
     if not m:
         return None
-    y, mo, d, h, mi = m.groups()
+    y, mo, d, h, mi, sign, oh, om = m.groups()
     try:
-        return datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0))
+        dt = datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0))
     except ValueError:
         return None
+    if h is not None and (sign or re.search(r"\b(GMT|UTC)\b", m.group(0))):
+        offset = timedelta(hours=int(oh or 0), minutes=int(om or 0)) * (-1 if sign == "-" else 1)
+        dt = dt.replace(tzinfo=timezone(offset)).astimezone().replace(tzinfo=None)
+    return dt
 
 
 def _title(name: str) -> str:
@@ -94,12 +100,12 @@ def source_key(cfg: dict) -> str:
     if cfg.get("kind") == "google_drive":
         return f"drive:{str(cfg.get('account', '')).lower()}"
     if cfg.get("kind") == "folder":
-        return f"folder:{Path(str(cfg.get('path', ''))).expanduser()}"
+        return f"folder:{Path(str(cfg.get('path', ''))).expanduser().resolve()}"
     raise ValueError(f"unknown transcript source kind: {cfg.get('kind')!r} (use 'google_drive' or 'folder')")
 
 
 def _folder_files(cfg: dict, since: Optional[datetime]) -> Iterator[dict]:
-    root = Path(str(cfg["path"])).expanduser()
+    root = Path(str(cfg["path"])).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"transcript folder not found: {root}")
     seen = 0
@@ -181,14 +187,17 @@ def sync_transcripts(db, sources: list[dict], should_stop: Callable[[], bool] = 
             break
         try:
             key = source_key(cfg)
-            # Drive is asked only for files changed since the last one seen;
-            # a folder is listed whole (a file copied in keeps its old date).
-            files = (_drive_files(cfg, db.transcripts_synced_until(key), drive_factory)
-                     if cfg.get("kind") == "google_drive" else _folder_files(cfg, None))
+            drive = cfg.get("kind") == "google_drive"
+            # Drive is asked only for files changed since its last complete
+            # scan; a folder is listed whole (a file copied in keeps its old date).
+            files = _drive_files(cfg, db.transcript_cursor(key), drive_factory) if drive else _folder_files(cfg, None)
+            newest, complete = None, True
             for f in files:
                 if should_stop():
+                    complete = False
                     break
-                if db.transcript_modified(f"{key}#{f['file_id']}") == f["modified"].isoformat(timespec="seconds"):
+                newest = max(newest or f["modified"], f["modified"])
+                if db.transcript_modified(f"{key}#{f['file_id']}") == f["modified"].isoformat():
                     continue
                 text = redact(f["read"]() or "")[:MAX_TEXT_CHARS]
                 if not text.strip():
@@ -199,11 +208,15 @@ def sync_transcripts(db, sources: list[dict], should_stop: Callable[[], bool] = 
                     "title": title, "file_name": f["name"], "url": f["url"],
                     "started_at": (named or f["created"]).isoformat(timespec="seconds"),
                     "created": f["created"].isoformat(timespec="seconds"),
-                    "modified": f["modified"].isoformat(timespec="seconds"),
+                    "modified": f["modified"].isoformat(),
                     "event_id": match_event(db, title, named, f["created"]),
                     "text": text, "synced_at": datetime.now().isoformat(timespec="seconds"),
                 })
                 saved += 1
+            # Move the cursor only after a whole scan: Drive lists newest
+            # first, so a cursor from a partial scan would skip older files.
+            if drive and complete and newest:
+                db.set_transcript_cursor(key, newest)
         except Exception as e:
             log.warning(f"Transcript sync failed for {cfg.get('kind')} {cfg.get('account') or cfg.get('path')}: {e}")
     rematch(db)
@@ -211,7 +224,8 @@ def sync_transcripts(db, sources: list[dict], should_stop: Callable[[], bool] = 
 
 
 def rematch(db, days: int = 30):
-    """Match transcripts stored before their meeting was synced."""
+    """Match transcripts stored before their meeting was synced, or whose
+    meeting moved (a moved event gets a new id)."""
     for t in db.unmatched_transcripts(datetime.now() - timedelta(days=days)):
         named = name_time(t["file_name"])
         if event_id := match_event(db, t["title"], named, datetime.fromisoformat(t["created"])):
