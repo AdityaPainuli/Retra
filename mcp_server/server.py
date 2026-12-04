@@ -51,7 +51,8 @@ mcp = MCPServer(
         "and history in the long-term notes, wiki_page to read a note or some of its sections, "
         "and facts for what the wiki holds true about a project or topic, "
         "when it became true and what it replaced (as_of for a past day), and meetings for "
-        "calendar events: who, when, the meeting link (person= for meetings with someone).\n\n"
+        "calendar events: who, when, the meeting link (person= for meetings with someone), "
+        "transcripts to find what was said in meetings and transcript to read one.\n\n"
         "How to use it: start broad (recent_work, coding_sessions), then search, then "
         "fetch detail (day_summary, wiki_page with sections). Wiki facts may carry "
         "a confidence label: say 'unconfirmed' for #watchlist facts and give both sides of "
@@ -621,7 +622,8 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
              query: Optional[str] = None, limit: int = 20, offset: int = 0) -> dict:
     """Calendar events from macOS Calendar, by start time: title, time,
     organizer, attendees (name, email, reply), your reply (`my_status`),
-    meeting link and notes. Default is today; `since`/`until` take
+    meeting link, notes and `transcript_id` (read it with `transcript`)
+    when a transcript was matched. Default is today; `since`/`until` take
     YYYY-MM-DD (until a date means through that day), ISO datetimes,
     'today', 'yesterday' or 'Nd'. Events two weeks either side of today
     are synced. `person` keeps events with an attendee or organizer whose
@@ -635,10 +637,85 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
         end += timedelta(days=1)
     if end <= start:
         return {"error": "until must be after since"}
-    rows = [e for e in get_db().get_calendar_events(start, end) if event_matches(e, person, query)]
-    events, paging = page([meeting_view(e) for e in rows[:MAX_RESULTS]], offset, limit)
+    rows = [e for e in get_db().get_calendar_events(start, end) if event_matches(e, person, query)][:MAX_RESULTS]
+    ids = get_db().transcript_ids_for_events([e["event_id"] for e in rows])
+    events, paging = page([{**meeting_view(e), "transcript_id": ids.get(e["event_id"])} for e in rows],
+                          offset, limit)
     return {"range": f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}", "person_filter": person,
             "query": query, "meetings": events, **paging}
+
+
+def _meeting_brief(e: Optional[dict]) -> Optional[dict]:
+    if not e:
+        return None
+    m = meeting_view(e, with_notes=False)
+    return {"title": m["title"], "start": m["start"], "end": m["end"],
+            "attendees": [a.get("name") or a.get("email") for a in m.get("attendees", [])]}
+
+
+def _event_by_id(event_id: Optional[str]) -> Optional[dict]:
+    if not event_id:
+        return None
+    start = datetime.fromisoformat(event_id.rsplit("@", 1)[1])
+    return next((e for e in get_db().get_calendar_events(start, start + timedelta(seconds=1))
+                 if e["event_id"] == event_id), None)
+
+
+def _transcript_private(t: dict) -> bool:
+    hay = " ".join(str(t.get(k) or "") for k in ("title", "source"))
+    return redact_text(hay) != hay
+
+
+@tool("transcripts", "calendar")
+def transcripts(query: Optional[str] = None, since: Optional[str] = None, until: Optional[str] = None,
+                person: Optional[str] = None, limit: int = 10, offset: int = 0) -> dict:
+    """Meeting transcripts (Google Meet transcripts and Gemini notes from
+    connected Drive accounts, and files from transcript folders), newest
+    first: title, when, source, link, size, and the calendar `meeting` it
+    records (title, time, attendees) when matched. With `query`, best match
+    first with a `snippet`; every word must appear, prefixes count.
+    `person` keeps transcripts whose meeting had an attendee whose name or
+    email contains it. `since`/`until` as in meetings (default last 30
+    days). Read one with `transcript`. When `has_more` is true, call again
+    with offset=`next_offset`."""
+    limit = max(1, min(limit, 30))
+    start, end = _session_range(since, until, 30)
+    words = re.findall(r"[^\W_]+", query or "")
+    match = " ".join(f'"{w}"*' for w in words) if words else None
+    rows = [t for t in get_db().get_transcripts(start, end, MAX_RESULTS, match) if not _transcript_private(t)]
+    out = []
+    for t in rows:
+        event = _event_by_id(t["event_id"])
+        if person:
+            p = person.lower()
+            people = json.loads(event.get("attendees") or "[]") + ([json.loads(event["organizer"])]
+                                                                   if event and event.get("organizer") else [])
+            if not event or not any(p in (a.get("name") or "").lower() or p in (a.get("email") or "").lower()
+                                    for a in people):
+                continue
+        item = {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
+                "source": t["source"], "url": t["url"], "chars": t["chars"], "meeting": _meeting_brief(event)}
+        if t.get("snippet"):
+            item["snippet"] = redact_highlighted(t["snippet"])
+        out.append(item)
+    out, paging = page(out, offset, limit)
+    return {"range": f"{start.date().isoformat()} to {(end - timedelta(seconds=1)).date().isoformat()}",
+            "query": query, "person_filter": person, "transcripts": out, **paging}
+
+
+@tool("transcripts", "calendar")
+def transcript(transcript_id: str, offset: int = 0) -> dict:
+    """One meeting transcript's text, in pages of 12000 characters
+    (`next_offset` when more is left), with the calendar `meeting` it
+    records. `transcript_id` is an `id` from `transcripts` or a meeting's
+    `transcript_id`."""
+    t = get_db().get_transcript(transcript_id)
+    if t is None or _transcript_private(t):
+        return {"error": f"no transcript {transcript_id!r}; find ids with `transcripts`"}
+    text = redact_text(t["text"]) or ""
+    return {"id": t["id"], "title": t["title"], "started_at": t["started_at"][:16].replace("T", " "),
+            "source": t["source"], "url": t["url"], "meeting": _meeting_brief(_event_by_id(t["event_id"])),
+            "chars": len(text), **_clip(text, max(0, offset))}
 
 
 @tool("commits")

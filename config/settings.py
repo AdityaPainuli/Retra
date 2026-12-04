@@ -265,6 +265,10 @@ class SourcesConfig:
     # Events from macOS Calendar (every account synced into Calendar.app):
     # who, when, the meeting link. Read on-device with EventKit.
     calendar: bool = True
+    # Meeting transcripts, one entry per place (see capture/transcripts.py):
+    # {"kind": "google_drive", "account": "you@work.com"} or
+    # {"kind": "folder", "path": "~/Dropbox/Transcripts"}.
+    transcripts: list = field(default_factory=list)
 
     @property
     def resolved_claude_code_dir(self) -> Path:

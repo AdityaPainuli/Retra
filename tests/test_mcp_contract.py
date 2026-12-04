@@ -127,6 +127,8 @@ SMOKE_CALLS = {
     "wiki_page": {"name": "retra"},
     "facts": {"subject": "retra"},
     "meetings": {},
+    "transcripts": {},
+    "transcript": {"transcript_id": "folder:/t#standup.txt"},
 }
 
 

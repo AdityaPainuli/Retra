@@ -363,6 +363,42 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start);
             """)
 
+            # Meeting transcripts (capture/transcripts.py) from Drive accounts
+            # and folders, each matched to the calendar event it records.
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS transcripts (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    url TEXT,
+                    started_at TEXT NOT NULL,
+                    created TEXT NOT NULL,
+                    modified TEXT NOT NULL,
+                    event_id TEXT,
+                    text TEXT NOT NULL,
+                    synced_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_transcripts_started ON transcripts(started_at);
+                CREATE INDEX IF NOT EXISTS idx_transcripts_event ON transcripts(event_id);
+                CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(
+                    title, text, content='transcripts', content_rowid='rowid'
+                );
+                CREATE TRIGGER IF NOT EXISTS transcripts_fts_ai AFTER INSERT ON transcripts BEGIN
+                    INSERT INTO transcripts_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS transcripts_fts_ad AFTER DELETE ON transcripts BEGIN
+                    INSERT INTO transcripts_fts(transcripts_fts, rowid, title, text)
+                    VALUES ('delete', old.rowid, old.title, old.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS transcripts_fts_au AFTER UPDATE ON transcripts BEGIN
+                    INSERT INTO transcripts_fts(transcripts_fts, rowid, title, text)
+                    VALUES ('delete', old.rowid, old.title, old.text);
+                    INSERT INTO transcripts_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
+                END;
+            """)
+
             # Wiki claims (export/claims.py): one row per statement a wiki page
             # makes, with the retra:// records it cites. Never edited in place:
             # a revision is a new row and the old one gets superseded_by, so the
@@ -891,6 +927,82 @@ class Database:
         except sqlite3.OperationalError:
             return []  # read-only store on a database from before calendar sync
         return [dict(r) for r in rows]
+
+    # ── Transcripts ───────────────────────────────────────────────
+
+    def save_transcript(self, t: dict):
+        """Insert or update one transcript, keeping its rowid (and FTS row)."""
+        cols = list(t)
+        with self._conn() as conn:
+            conn.execute(
+                f"INSERT INTO transcripts ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+                f"ON CONFLICT(id) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in cols if c != 'id')}",
+                tuple(t[c] for c in cols),
+            )
+
+    def transcripts_synced_until(self, source: str) -> Optional[datetime]:
+        with self._conn() as conn:
+            v = conn.execute("SELECT MAX(modified) FROM transcripts WHERE source = ?", (source,)).fetchone()[0]
+        return datetime.fromisoformat(v) if v else None
+
+    def transcript_modified(self, transcript_id: str) -> Optional[str]:
+        with self._conn() as conn:
+            r = conn.execute("SELECT modified FROM transcripts WHERE id = ?", (transcript_id,)).fetchone()
+        return r[0] if r else None
+
+    def unmatched_transcripts(self, since: datetime) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT id, title, file_name, created FROM transcripts "
+                                "WHERE event_id IS NULL AND started_at >= ?", (since.isoformat(),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_transcript_event(self, transcript_id: str, event_id: str):
+        with self._conn() as conn:
+            conn.execute("UPDATE transcripts SET event_id = ? WHERE id = ?", (event_id, transcript_id))
+
+    _TRANSCRIPT_COLS = "t.id, t.source, t.title, t.url, t.started_at, t.event_id, length(t.text) AS chars"
+
+    def get_transcripts(self, start: datetime, end: datetime, limit: int,
+                        match: Optional[str] = None) -> list[dict]:
+        """Transcripts that started in [start, end), newest first, or best
+        match first with `match` (an FTS5 query) and a snippet."""
+        try:
+            with self._conn() as conn:
+                if match:
+                    rows = conn.execute(
+                        f"SELECT {self._TRANSCRIPT_COLS}, snippet(transcripts_fts, 1, '[', ']', ' … ', 24) AS snippet "
+                        "FROM transcripts_fts f JOIN transcripts t ON t.rowid = f.rowid "
+                        "WHERE transcripts_fts MATCH ? AND t.started_at >= ? AND t.started_at < ? "
+                        "ORDER BY bm25(transcripts_fts) LIMIT ?",
+                        (match, start.isoformat(), end.isoformat(), limit)).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT {self._TRANSCRIPT_COLS} FROM transcripts t "
+                        "WHERE t.started_at >= ? AND t.started_at < ? ORDER BY t.started_at DESC LIMIT ?",
+                        (start.isoformat(), end.isoformat(), limit)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def get_transcript(self, transcript_id: str) -> Optional[dict]:
+        try:
+            with self._conn() as conn:
+                r = conn.execute("SELECT * FROM transcripts WHERE id = ?", (transcript_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return dict(r) if r else None
+
+    def transcript_ids_for_events(self, event_ids: list[str]) -> dict[str, str]:
+        if not event_ids:
+            return {}
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    f"SELECT event_id, id FROM transcripts WHERE event_id IN ({', '.join('?' * len(event_ids))}) "
+                    "ORDER BY modified", event_ids).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {r["event_id"]: r["id"] for r in rows}
 
     # ── Daily Summaries ───────────────────────────────────────────
 

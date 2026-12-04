@@ -88,6 +88,6 @@ def test_status_works_before_the_database_exists(retra, monkeypatch, tmp_path):
     s = _call(retra, "get_status")
     assert "error" not in s
     assert s["latest"] == {"activity": None, "screen_text": None, "coding_sessions": None, "commits": None,
-                           "calendar": None}
+                           "calendar": None, "transcripts": None}
     assert s["capture"]["recording"] is True and s["pipeline"]["wiki"]["ok"] is True
     assert s["db_size_mb"] is None
