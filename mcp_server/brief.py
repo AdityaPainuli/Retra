@@ -21,6 +21,7 @@ from typing import Optional
 from mcp_server.status import status as retra_status
 from mcp_server.store import (
     MAX_RESULTS, commit_is_private, get_db, load_spans, meeting_view, project_breakdown, redact_text,
+    visible_transcript_id,
     session_is_private, short,
 )
 from mcp_server.usage import BRIEF_TOOL, log_call
@@ -92,8 +93,10 @@ def _projects_line(d: date, end: datetime) -> Optional[str]:
 
 def _meetings_section(today: date, now: datetime) -> list[str]:
     """Today's meetings that aren't all-day or declined, marked done, now or next."""
-    events = [meeting_view(e, with_notes=False)
-              for e in get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))]
+    rows = get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))
+    found = get_db().transcripts_for_events([r["event_id"] for r in rows])
+    events = [{**meeting_view(r, with_notes=False), "transcript_id": visible_transcript_id(r, found.get(r["event_id"]))}
+              for r in rows]
     events = [e for e in events if not e.get("all_day") and e.get("my_status") != "declined"]
     if not events:
         return []
@@ -103,7 +106,8 @@ def _meetings_section(today: date, now: datetime) -> list[str]:
         when = "done" if e["end"] <= stamp else ("now" if e["start"] <= stamp else "next")
         names = [a.get("name") or a.get("email") for a in e.get("attendees", [])]
         people = ", ".join(n for n in names[:MAX_NAMES] if n) + (f" +{len(names) - MAX_NAMES}" if len(names) > MAX_NAMES else "")
-        lines.append(f"- {e['start'][11:]}-{e['end'][11:]} ({when}) {e['title']}" + (f" with {people}" if people else ""))
+        lines.append(f"- {e['start'][11:]}-{e['end'][11:]} ({when}) {e['title']}" + (f" with {people}" if people else "")
+                     + (f" [transcript: {e['transcript_id']}]" if e.get("transcript_id") else ""))
     return lines
 
 

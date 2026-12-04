@@ -48,6 +48,13 @@ def retra(tmp_path, monkeypatch):
         "log_size": 1, "log_mtime": 1.0,
     }, [((now - timedelta(minutes=50)).isoformat(), "prompt", "write the contract test")])
 
+    db.save_transcript({
+        "id": "folder:/t#standup.txt", "source": "folder:/t", "file_id": "standup.txt", "title": "standup",
+        "file_name": "standup.txt", "url": "file:///t/standup.txt", "started_at": now.isoformat(),
+        "created": now.isoformat(), "modified": now.isoformat(), "event_id": None,
+        "text": "We agreed to ship the contract test.", "synced_at": now.isoformat(),
+    })
+
     # Default settings, not the local config: fixed privacy rules, and a vault in tmp_path so
     # wiki_page never reads the developer's real notes.
     vault = tmp_path / "vault"
