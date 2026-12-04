@@ -25,7 +25,7 @@ HEARTBEAT_STALE_SEC = 45
 # Compiles run nightly at 23:00, so >36h without a success means a missed night.
 COMPILE_STALE_HOURS = 36
 
-RAW_SOURCES = ("activity", "screen_text", "coding_sessions", "commits", "calendar", "transcripts")
+RAW_SOURCES = ("activity", "screen_text", "coding_sessions", "commits", "calendar", "transcripts", "commitments")
 # Nightly pipeline stages, each with the name used in warnings. ai_summary can
 # fail while the journal and wiki succeed, leaving day_summary without a reflection.
 COMPILED_SOURCES = {"journal": "daily journal", "ai_summary": "AI reflection", "wiki": "wiki"}
@@ -38,6 +38,7 @@ _LATEST_SQL = {
     "commits": "SELECT MAX(committed_at) FROM git_commits",
     "calendar": "SELECT MAX(synced_at) FROM calendar_events",
     "transcripts": "SELECT MAX(synced_at) FROM transcripts",
+    "commitments": "SELECT MAX(scanned_at) FROM commitment_scans",
 }
 
 

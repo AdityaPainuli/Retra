@@ -3,6 +3,7 @@ Retra SQLite Database
 Schema, migrations, and query layer.
 """
 
+import re
 import sqlite3
 import json
 from datetime import datetime, date, timedelta
@@ -402,6 +403,41 @@ class Database:
                     VALUES ('delete', old.rowid, old.title, old.text);
                     INSERT INTO transcripts_fts(rowid, title, text) VALUES (new.rowid, new.title, new.text);
                 END;
+            """)
+
+            # Commitments ledger (export/commitments.py): promises between the
+            # user and other people, each backed by quoted evidence. A status
+            # change is a new evidence row, never a silent edit.
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS commitments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    direction TEXT NOT NULL,            -- mine | theirs
+                    who TEXT NOT NULL,
+                    what TEXT NOT NULL,
+                    due TEXT,
+                    due_text TEXT,
+                    status TEXT NOT NULL DEFAULT 'open', -- open | done | dropped
+                    fingerprint TEXT NOT NULL,
+                    made_at TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    closed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments(status, due);
+                CREATE TABLE IF NOT EXISTS commitment_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    commitment_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,                 -- made | seen | done | dropped | reopened
+                    source_kind TEXT,
+                    source_ref TEXT,
+                    quote TEXT,
+                    at TEXT NOT NULL,
+                    UNIQUE (commitment_id, kind, source_ref, quote)
+                );
+                CREATE TABLE IF NOT EXISTS commitment_scans (
+                    source_ref TEXT PRIMARY KEY,
+                    digest TEXT NOT NULL,
+                    scanned_at TEXT NOT NULL
+                );
             """)
 
             # Wiki claims (export/claims.py): one row per statement a wiki page
@@ -1034,6 +1070,97 @@ class Database:
         except sqlite3.OperationalError:
             return {}
         return {r["event_id"]: dict(r) for r in rows}
+
+    # ── Commitments ───────────────────────────────────────────────
+
+    @staticmethod
+    def _fingerprint(direction: str, who: str, what: str) -> str:
+        norm = lambda t: " ".join(re.findall(r"[a-z0-9]+", t.lower()))
+        return f"{direction}|{norm(who)}|{norm(what)}"
+
+    def record_commitment(self, direction: str, who: str, what: str, due: Optional[str], due_text: Optional[str],
+                          same_as: Optional[int], source_ref: str, source_kind: str, quote: str,
+                          at: datetime) -> int:
+        """Add a commitment, or note it was seen again (same id, or the same
+        open promise in other words). Returns its id."""
+        fp = self._fingerprint(direction, who, what)
+        stamp = at.isoformat(timespec="seconds")
+        with self._conn() as conn:
+            row = None
+            if same_as:
+                row = conn.execute("SELECT id, due FROM commitments WHERE id = ? AND status = 'open'",
+                                   (same_as,)).fetchone()
+            row = row or conn.execute("SELECT id, due FROM commitments WHERE fingerprint = ? AND status = 'open'",
+                                      (fp,)).fetchone()
+            if row is None:
+                cid = conn.execute(
+                    "INSERT INTO commitments (direction, who, what, due, due_text, fingerprint, made_at, last_seen) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (direction, who, what, due, due_text, fp, stamp, stamp)).lastrowid
+                kind = "made"
+            else:
+                cid, kind = row["id"], "seen"
+                conn.execute("UPDATE commitments SET last_seen = max(last_seen, ?) WHERE id = ?", (stamp, cid))
+                if due and due != row["due"]:
+                    conn.execute("UPDATE commitments SET due = ?, due_text = ? WHERE id = ?", (due, due_text, cid))
+            conn.execute("INSERT OR IGNORE INTO commitment_evidence (commitment_id, kind, source_kind, source_ref, "
+                         "quote, at) VALUES (?, ?, ?, ?, ?, ?)", (cid, kind, source_kind, source_ref, quote, stamp))
+        return cid
+
+    def close_commitment(self, cid: int, status: str, source_ref: Optional[str] = None, quote: Optional[str] = None,
+                         at: Optional[datetime] = None) -> bool:
+        """Mark an open commitment done or dropped (or reopen it with status
+        'open'). Returns whether anything changed."""
+        stamp = (at or datetime.now()).isoformat(timespec="seconds")
+        with self._conn() as conn:
+            row = conn.execute("SELECT status FROM commitments WHERE id = ?", (cid,)).fetchone()
+            if row is None or row["status"] == status or (status != "open" and row["status"] != "open"):
+                return False
+            conn.execute("UPDATE commitments SET status = ?, closed_at = ? WHERE id = ?",
+                         (status, None if status == "open" else stamp, cid))
+            conn.execute("INSERT OR IGNORE INTO commitment_evidence (commitment_id, kind, source_kind, source_ref, "
+                         "quote, at) VALUES (?, ?, ?, ?, ?, ?)",
+                         (cid, "reopened" if status == "open" else status,
+                          source_ref.split("://", 1)[1].split("/", 1)[0] if source_ref else "manual",
+                          source_ref, quote, stamp))
+        return True
+
+    def get_commitments(self, status: Optional[str] = "open", limit: int = 200, ids: Optional[list[int]] = None) -> list[dict]:
+        """Commitments, overdue and soonest due first, then newest."""
+        sql, params = "SELECT * FROM commitments WHERE 1 = 1", []
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        if ids is not None:
+            sql += f" AND id IN ({', '.join('?' * len(ids)) or 'NULL'})"
+            params += ids
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(sql + " ORDER BY due IS NULL, due, made_at DESC LIMIT ?", (*params, limit)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def get_commitment_evidence(self, ids: list[int]) -> dict[int, list[dict]]:
+        if not ids:
+            return {}
+        with self._conn() as conn:
+            rows = conn.execute(f"SELECT * FROM commitment_evidence WHERE commitment_id IN ({', '.join('?' * len(ids))}) "
+                                "ORDER BY at, id", ids).fetchall()
+        out: dict[int, list[dict]] = {}
+        for r in rows:
+            out.setdefault(r["commitment_id"], []).append(dict(r))
+        return out
+
+    def commitment_scan_digest(self, source_ref: str) -> Optional[str]:
+        with self._conn() as conn:
+            r = conn.execute("SELECT digest FROM commitment_scans WHERE source_ref = ?", (source_ref,)).fetchone()
+        return r[0] if r else None
+
+    def mark_commitment_scanned(self, source_ref: str, digest: str):
+        with self._conn() as conn:
+            conn.execute("INSERT INTO commitment_scans (source_ref, digest, scanned_at) VALUES (?, ?, ?) "
+                         "ON CONFLICT(source_ref) DO UPDATE SET digest = excluded.digest, scanned_at = excluded.scanned_at",
+                         (source_ref, digest, datetime.now().isoformat(timespec="seconds")))
 
     # ── Daily Summaries ───────────────────────────────────────────
 

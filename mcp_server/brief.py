@@ -34,6 +34,8 @@ MAX_COMMITS = 5
 MAX_CHARS = 4000
 MAX_MEETINGS = 8
 MAX_NAMES = 4
+MAX_COMMITMENTS = 6
+DUE_SOON_DAYS = 3
 
 
 def _start_of(d: date) -> datetime:
@@ -111,6 +113,53 @@ def _meetings_section(today: date, now: datetime) -> list[str]:
     return lines
 
 
+def _attends(c: dict, people: list[dict]) -> Optional[str]:
+    """The meeting attendee a commitment's `who` names, if any."""
+    who = c["who"].lower()
+    for p in people:
+        name, email = (p.get("name") or "").lower(), (p.get("email") or "").lower()
+        first = name.split()[0] if name.split() else ""
+        if (name and (name in who or who in name)) or (email and (email in who or who == email.split("@")[0])) \
+                or (len(first) > 2 and first in who.split()):
+            return p.get("name") or p.get("email")
+    return None
+
+
+def _commitments_section(today: date, now: datetime) -> list[str]:
+    """Open commitments with people in today's upcoming meetings, then
+    overdue and soon-due ones."""
+    open_items = get_db().get_commitments(status="open", limit=500)
+    open_items = [c for c in open_items if redact_text(c["what"]) == c["what"] and redact_text(c["who"]) == c["who"]]
+    if not open_items:
+        return []
+    stamp = now.strftime("%Y-%m-%d %H:%M")
+    upcoming = [meeting_view(r, with_notes=False)
+                for r in get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))]
+    upcoming = [e for e in upcoming if not e.get("all_day") and e.get("my_status") != "declined" and e["end"] > stamp]
+
+    def line(c: dict, note: str = "") -> str:
+        owes = f"I owe {c['who']}" if c["direction"] == "mine" else f"{c['who']} owes me"
+        due = f", due {c['due']}" if c["due"] else ""
+        return f"- #{c['id']} {owes}: {c['what']}{due}{note}"
+
+    lines, shown = [], set()
+    for e in upcoming:
+        for c in open_items:
+            if c["id"] not in shown and _attends(c, e.get("attendees", [])):
+                shown.add(c["id"])
+                lines.append(line(c, f" (in {e['title']} at {e['start'][11:]})"))
+    soon = (today + timedelta(days=DUE_SOON_DAYS)).isoformat()
+    for c in open_items:
+        if c["id"] not in shown and c["due"] and c["due"] <= soon:
+            shown.add(c["id"])
+            lines.append(line(c, " OVERDUE" if c["due"] < today.isoformat() else ""))
+    if not lines:
+        return []
+    total = len(open_items)
+    return ([f"\n## Commitments ({total} open; `commitments` tool for all)"] + lines[:MAX_COMMITMENTS]
+            + ([f"- ... {len(lines) - MAX_COMMITMENTS} more"] if len(lines) > MAX_COMMITMENTS else []))
+
+
 def build(cwd: Optional[str] = None, exclude_session: Optional[str] = None,
           now: Optional[datetime] = None) -> str:
     """The brief as markdown. `cwd` is the folder the agent session opened in."""
@@ -119,12 +168,13 @@ def build(cwd: Optional[str] = None, exclude_session: Optional[str] = None,
     db = get_db()
     out = [f"# Retra brief ({now:%a %Y-%m-%d %H:%M})",
            "Context from Retra, the user's local work memory. Use it to pick up where they left off; "
-           "ask the Retra MCP tools (coding_sessions, day_summary, meetings, commits, search_screen_text) for more."]
+           "ask the Retra MCP tools (coding_sessions, day_summary, meetings, commitments, commits, search_screen_text) for more."]
 
     st = retra_status()
     for w in st.get("warnings", []):
         out.append(f"Warning: {w}")
     out += _meetings_section(today, now)
+    out += _commitments_section(today, now)
 
     try:
         sessions = db.get_agent_sessions(_start_of(today - timedelta(days=SESSION_DAYS)),
@@ -193,6 +243,8 @@ def build(cwd: Optional[str] = None, exclude_session: Optional[str] = None,
 
 def run_hook(stdin_text: str) -> str:
     """Build the brief for a Claude Code SessionStart hook. Never raises."""
+    if os.environ.get("RETRA_NO_BRIEF"):
+        return ""  # Retra's own headless runs (e.g. the commitments scan)
     started = time.monotonic()
     ok, text, args = False, "", {}
     try:

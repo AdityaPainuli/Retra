@@ -33,6 +33,7 @@ from capture.claude_sessions import sync_sessions
 from capture.calendar import sync_calendar
 from capture.git_commits import sync_commits
 from capture.transcripts import sync_transcripts
+from export.commitments import scan as scan_commitments
 from capture.idle_detector import is_user_idle
 from storage.database import Database
 from storage.models import WindowEvent, Screenshot
@@ -46,6 +47,8 @@ logging.basicConfig(
 log = logging.getLogger("retra")
 
 SOURCES_SYNC_INTERVAL = 300  # seconds between Claude Code session log scans
+COMMITMENTS_SCAN_INTERVAL = 3 * 3600
+COMMITMENTS_FIRST_DELAY = 600  # let the sources sync first
 
 
 def _backup_db(src: Path, dest: Path):
@@ -89,6 +92,12 @@ class CaptureDaemon:
         self._sources_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="retra-sources")
         self._last_sources_sync: float = 0
         self._sources_running = threading.Event()
+
+        # The commitments scan calls `claude -p` and can take minutes, so it
+        # gets its own worker and never holds up the source syncs.
+        self._commitments_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="retra-commitments")
+        self._last_commitments_scan: float = time.time() - COMMITMENTS_SCAN_INTERVAL + COMMITMENTS_FIRST_DELAY
+        self._commitments_running = threading.Event()
 
         self._events_since_start = 0
         self._screenshots_since_start = 0
@@ -214,6 +223,26 @@ class CaptureDaemon:
                     log.warning(f"Transcript sync failed: {e}")
         finally:
             self._sources_running.clear()
+
+    def _maybe_scan_commitments(self):
+        if not self.settings.sources.commitments or self._commitments_running.is_set():
+            return
+        if time.time() - self._last_commitments_scan < COMMITMENTS_SCAN_INTERVAL:
+            return
+        self._last_commitments_scan = time.time()
+        self._commitments_running.set()
+        self._commitments_pool.submit(self._scan_commitments)
+
+    def _scan_commitments(self):
+        """Runs on the commitments worker."""
+        try:
+            stats = scan_commitments(self.db, should_stop=lambda: not self.running)
+            if stats["units"]:
+                log.info(f"Commitments scan: {stats}")
+        except Exception as e:
+            log.warning(f"Commitments scan failed: {e}")
+        finally:
+            self._commitments_running.clear()
 
     def _process_screen_text_backlog(self):
         """Runs on the OCR worker."""
@@ -566,6 +595,7 @@ class CaptureDaemon:
                     self._maybe_catchup()
 
                 self._maybe_sync_sources()
+                self._maybe_scan_commitments()
 
             except Exception as e:
                 log.error(f"Capture error: {e}")
