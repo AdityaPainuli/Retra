@@ -30,6 +30,7 @@ from capture.window_tracker import (
 from capture.screenshot import ScreenshotCapture, purge_old_images
 from capture.screen_text import ocr_screenshot, process_backlog
 from capture.claude_sessions import sync_sessions
+from capture.calendar import sync_calendar
 from capture.git_commits import sync_commits
 from capture.idle_detector import is_user_idle
 from storage.database import Database
@@ -167,7 +168,7 @@ class CaptureDaemon:
 
     def _maybe_sync_sources(self):
         sources = self.settings.sources
-        if not (sources.claude_code or sources.git_commits) or self._sources_running.is_set():
+        if not (sources.claude_code or sources.git_commits or sources.calendar) or self._sources_running.is_set():
             return
         if time.time() - self._last_sources_sync < SOURCES_SYNC_INTERVAL:
             return
@@ -195,6 +196,11 @@ class CaptureDaemon:
                         log.info(f"Synced {saved} git commit(s)")
                 except Exception as e:
                     log.warning(f"Git commit sync failed: {e}")
+            if sources.calendar:
+                try:
+                    sync_calendar(self.db)
+                except Exception as e:
+                    log.warning(f"Calendar sync failed: {e}")
         finally:
             self._sources_running.clear()
 

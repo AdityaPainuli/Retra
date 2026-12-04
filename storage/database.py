@@ -340,6 +340,29 @@ class Database:
                 END;
             """)
 
+            # Calendar events (capture/calendar.py), read from macOS Calendar.
+            # A sync replaces the rows of the window it read, so moved and
+            # deleted events don't linger.
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS calendar_events (
+                    event_id TEXT PRIMARY KEY,
+                    calendar TEXT,
+                    title TEXT NOT NULL,
+                    start TEXT NOT NULL,
+                    "end" TEXT NOT NULL,
+                    all_day INTEGER NOT NULL DEFAULT 0,
+                    location TEXT,
+                    meet_code TEXT,
+                    join_url TEXT,
+                    organizer TEXT,
+                    attendees TEXT,
+                    my_status TEXT,
+                    notes TEXT,
+                    synced_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start);
+            """)
+
             # Wiki claims (export/claims.py): one row per statement a wiki page
             # makes, with the retra:// records it cites. Never edited in place:
             # a revision is a new row and the old one gets superseded_by, so the
@@ -838,6 +861,36 @@ class Database:
                 [tuple(c[k] for k in cols) for c in commits],
             )
             return conn.execute(count).fetchone()[0] - before
+
+    # ── Calendar ──────────────────────────────────────────────────
+
+    def replace_calendar_events(self, start: datetime, end: datetime, events: list[dict]) -> int:
+        """Make the stored events starting in [start, end) exactly `events`.
+        Returns how many are stored."""
+        with self._conn() as conn:
+            conn.execute("DELETE FROM calendar_events WHERE start >= ? AND start < ?",
+                         (start.isoformat(), end.isoformat()))
+            if events:
+                cols = list(events[0])
+                names = ", ".join(f'"{c}"' for c in cols)  # "end" is a keyword
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO calendar_events ({names}) "
+                    f"VALUES ({', '.join('?' * len(cols))})",
+                    [tuple(e[c] for c in cols) for e in events],
+                )
+        return len(events)
+
+    def get_calendar_events(self, start: datetime, end: datetime) -> list[dict]:
+        """Events overlapping [start, end), by start time."""
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    'SELECT * FROM calendar_events WHERE start < ? AND "end" > ? ORDER BY start, title',
+                    (end.isoformat(), start.isoformat()),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []  # read-only store on a database from before calendar sync
+        return [dict(r) for r in rows]
 
     # ── Daily Summaries ───────────────────────────────────────────
 

@@ -25,7 +25,7 @@ from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
     active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
-    MAX_RESULTS, get_db, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
+    MAX_RESULTS, get_db, meeting_view, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
     redact_highlighted, redact_text, session_is_private, short, timeline, title_breakdown, url_breakdown,
 )
 from mcp_server import wiki_search
@@ -50,7 +50,8 @@ mcp = MCPServer(
         "and why (PR descriptions included; the final word on a decision), search_wiki to find decisions "
         "and history in the long-term notes, wiki_page to read a note or some of its sections, "
         "and facts for what the wiki holds true about a project or topic, "
-        "when it became true and what it replaced (as_of for a past day).\n\n"
+        "when it became true and what it replaced (as_of for a past day), and meetings for "
+        "calendar events: who, when, the meeting link (person= for meetings with someone).\n\n"
         "How to use it: start broad (recent_work, coding_sessions), then search, then "
         "fetch detail (day_summary, wiki_page with sections). Wiki facts may carry "
         "a confidence label: say 'unconfirmed' for #watchlist facts and give both sides of "
@@ -243,12 +244,13 @@ def _day_commits(d: date) -> list[dict]:
             for c in _unique_commits(rows)][:25]
 
 
-@tool("activity", "ai_summary", "coding_sessions", "commits")
+@tool("activity", "ai_summary", "coding_sessions", "commits", "calendar")
 def day_summary(day: str = "today") -> dict:
     """One day (YYYY-MM-DD, 'today' or 'yesterday'): focus score, category
     minutes, projects, top titles, a timeline of blocks of 5+ minutes, the
     Claude Code sessions with turns that day (each one's last recap that day
-    is where it stood at the day's end), the git commits made that day
+    is where it stood at the day's end), that day's calendar meetings
+    (without notes; see `meetings`), the git commits made that day
     (subjects; read bodies with `commits`), and the saved AI reflection if one
     exists. Stats, timeline and sessions are computed live; the reflection is
     a snapshot from when it was written."""
@@ -285,6 +287,8 @@ def day_summary(day: str = "today") -> dict:
         "titles": title_breakdown(spans, 12),
         "timeline": timeline(spans),
         "coding_sessions": _day_coding(d),
+        "meetings": [meeting_view(e, with_notes=False) for e in
+                     get_db().get_calendar_events(_start_of(d), _start_of(d + timedelta(days=1)))],
         "commits": _day_commits(d),
         "ai_summary": redact_text(summary.ai_summary),
         "ai_summary_written_at": f"{written:%Y-%m-%d %H:%M}" if summary.ai_summary and written else None,
@@ -610,6 +614,39 @@ def _unique_commits(rows: list[dict]) -> list[dict]:
     same commits."""
     seen: set[str] = set()
     return [c for c in rows if not commit_is_private(c) and not (c["sha"] in seen or seen.add(c["sha"]))]
+
+
+@tool("calendar")
+def meetings(since: Optional[str] = None, until: Optional[str] = None, person: Optional[str] = None,
+             query: Optional[str] = None, limit: int = 20, offset: int = 0) -> dict:
+    """Calendar events from macOS Calendar, by start time: title, time,
+    organizer, attendees (name, email, reply), your reply (`my_status`),
+    meeting link and notes. Default is today; `since`/`until` take
+    YYYY-MM-DD (until a date means through that day), ISO datetimes,
+    'today', 'yesterday' or 'Nd'. Events two weeks either side of today
+    are synced. `person` keeps events with an attendee or organizer whose
+    name or email contains it ('last meeting with X': person=X,
+    since='30d'). `query` keeps events whose title or notes contain it.
+    When `has_more` is true, call again with offset=`next_offset`."""
+    limit = max(1, min(limit, 50))
+    start = parse_when(since, _start_of(date.today()))
+    end = parse_when(until, _start_of(date.today() + timedelta(days=1)))
+    if until and len(until.strip()) == 10:
+        end += timedelta(days=1)
+    if end <= start:
+        return {"error": "until must be after since"}
+    events = [meeting_view(e) for e in get_db().get_calendar_events(start, end)]
+    if person:
+        p = person.lower()
+        events = [e for e in events if p in (e.get("organizer") or "").lower() or any(
+            p in (a.get("name") or "").lower() or p in (a.get("email") or "").lower()
+            for a in e.get("attendees", []))]
+    if query:
+        q = query.lower()
+        events = [e for e in events if q in e["title"].lower() or q in (e.get("notes") or "").lower()]
+    events, paging = page(events, offset, limit)
+    return {"range": f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}", "person_filter": person,
+            "query": query, "meetings": events, **paging}
 
 
 @tool("commits")

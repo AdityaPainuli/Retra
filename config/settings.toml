@@ -42,3 +42,4 @@ auto_open = true
 [sources]
 claude_code = true                      # read Claude Code session logs (prompts, recaps, files changed)
 claude_code_dir = "~/.claude/projects"
+calendar = true                         # read macOS Calendar events (who, when, meeting link) on-device

@@ -262,6 +262,9 @@ class SourcesConfig:
     # Commits of local git repos: what shipped and why (squash-merged PRs
     # carry their description). Read with `git log`, never pushed anywhere.
     git_commits: bool = True
+    # Events from macOS Calendar (every account synced into Calendar.app):
+    # who, when, the meeting link. Read on-device with EventKit.
+    calendar: bool = True
 
     @property
     def resolved_claude_code_dir(self) -> Path:

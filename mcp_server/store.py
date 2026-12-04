@@ -9,6 +9,7 @@ attribution pass, so numbers line up with the dashboard's project view.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from collections import defaultdict
@@ -296,6 +297,32 @@ def commit_is_private(c: dict) -> bool:
     """A commit whose repository folder, project or repo name matches the blocklist."""
     hay = " ".join(str(c.get(k) or "") for k in ("repo_path", "project", "repo"))
     return redact_text(hay) != hay
+
+
+def meeting_view(e: dict, with_notes: bool = True) -> dict:
+    """A calendar event as agents see it. An event matching the blocklist
+    keeps only its time."""
+    hay = " ".join(str(e.get(k) or "") for k in ("title", "calendar", "location"))
+    base = {"start": e["start"][:16].replace("T", " "), "end": e["end"][:16].replace("T", " ")}
+    if redact_text(hay) != hay:
+        return {**base, "title": PRIVATE}
+    people = json.loads(e.get("attendees") or "[]")
+    organizer = json.loads(e["organizer"]) if e.get("organizer") else None
+    out = {
+        **base,
+        "title": e["title"],
+        "calendar": e.get("calendar"),
+        "all_day": bool(e.get("all_day")),
+        "my_status": e.get("my_status"),
+        "organizer": (organizer.get("name") or organizer.get("email")) if organizer else None,
+        "attendees": [{"name": p.get("name"), "email": p.get("email"), "status": p.get("status")}
+                      for p in people if not p.get("me")],
+        "join_url": e.get("join_url"),
+        "location": e.get("location"),
+    }
+    if with_notes and e.get("notes"):
+        out["notes"] = short(redact_text(e["notes"]), 600)
+    return out
 
 
 def db_path() -> Path:
