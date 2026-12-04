@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager
@@ -299,12 +300,55 @@ def commit_is_private(c: dict) -> bool:
     return redact_text(hay) != hay
 
 
+_URL_RE = re.compile(r"\bhttps?://[^\s<>\"')\]]+", re.I)
+
+
+def strip_url_params(text: Optional[str]) -> Optional[str]:
+    """Every URL in `text` without its query and fragment (meeting links
+    carry passwords there, e.g. Zoom's ?pwd=)."""
+    if not text:
+        return text
+    return _URL_RE.sub(lambda m: m.group(0).split("?", 1)[0].split("#", 1)[0], text)
+
+
+def event_is_private(e: Optional[dict]) -> bool:
+    """An event whose title, calendar, place, link, notes, organizer or any
+    attendee matches the blocklist."""
+    if not e:
+        return False
+    hay = " ".join(str(e.get(k) or "") for k in
+                   ("title", "calendar", "location", "join_url", "notes", "organizer", "attendees"))
+    return redact_text(hay) != hay
+
+
+def event_notes(e: dict) -> Optional[str]:
+    """The event's full notes as agents may see them (links without
+    parameters, blocked lines removed)."""
+    return redact_text(strip_url_params(e.get("notes"))) if e.get("notes") else None
+
+
+def event_matches(e: dict, person: Optional[str] = None, query: Optional[str] = None) -> bool:
+    """`person` in the organizer's or an attendee's name or email; `query` in
+    the title or the full notes. A private event never matches a filter."""
+    if (person or query) and event_is_private(e):
+        return False
+    if person:
+        p = person.lower()
+        people = json.loads(e.get("attendees") or "[]") + ([json.loads(e["organizer"])] if e.get("organizer") else [])
+        if not any(p in (x.get("name") or "").lower() or p in (x.get("email") or "").lower() for x in people):
+            return False
+    if query:
+        q = query.lower()
+        if q not in e["title"].lower() and q not in (event_notes(e) or "").lower():
+            return False
+    return True
+
+
 def meeting_view(e: dict, with_notes: bool = True) -> dict:
-    """A calendar event as agents see it. An event matching the blocklist
+    """A calendar event as agents see it. A private event (event_is_private)
     keeps only its time."""
-    hay = " ".join(str(e.get(k) or "") for k in ("title", "calendar", "location"))
     base = {"start": e["start"][:16].replace("T", " "), "end": e["end"][:16].replace("T", " ")}
-    if redact_text(hay) != hay:
+    if event_is_private(e):
         return {**base, "title": PRIVATE}
     people = json.loads(e.get("attendees") or "[]")
     organizer = json.loads(e["organizer"]) if e.get("organizer") else None
@@ -317,11 +361,11 @@ def meeting_view(e: dict, with_notes: bool = True) -> dict:
         "organizer": (organizer.get("name") or organizer.get("email")) if organizer else None,
         "attendees": [{"name": p.get("name"), "email": p.get("email"), "status": p.get("status")}
                       for p in people if not p.get("me")],
-        "join_url": e.get("join_url"),
-        "location": e.get("location"),
+        "join_url": strip_url_params(e.get("join_url")),
+        "location": strip_url_params(e.get("location")),
     }
-    if with_notes and e.get("notes"):
-        out["notes"] = short(redact_text(e["notes"]), 600)
+    if with_notes and (notes := event_notes(e)):
+        out["notes"] = short(notes, 600)
     return out
 
 

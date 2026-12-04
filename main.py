@@ -281,7 +281,9 @@ def cmd_calendar_access():
             print(f"[Retra] Calendar access: {state}. Allow retra-calendar in System Settings > "
                   "Privacy & Security > Calendars, then run this again.")
             sys.exit(1)
-        print(f"[Retra] Calendar access granted. Synced {sync_calendar(Database(DB_PATH))} event(s).")
+        from config.settings import get_settings
+        synced = sync_calendar(Database(DB_PATH), retention_days=get_settings().privacy.event_retention_days)
+        print(f"[Retra] Calendar access granted. Synced {synced} event(s).")
     except CalendarError as e:
         print(f"[Retra] Calendar: {e}")
         sys.exit(1)

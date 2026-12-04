@@ -25,7 +25,7 @@ from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
     active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
-    MAX_RESULTS, get_db, meeting_view, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
+    MAX_RESULTS, event_matches, get_db, meeting_view, label, load_spans, minutes, page, parse_day, parse_when, project_breakdown,
     redact_highlighted, redact_text, session_is_private, short, timeline, title_breakdown, url_breakdown,
 )
 from mcp_server import wiki_search
@@ -635,16 +635,8 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
         end += timedelta(days=1)
     if end <= start:
         return {"error": "until must be after since"}
-    events = [meeting_view(e) for e in get_db().get_calendar_events(start, end)]
-    if person:
-        p = person.lower()
-        events = [e for e in events if p in (e.get("organizer") or "").lower() or any(
-            p in (a.get("name") or "").lower() or p in (a.get("email") or "").lower()
-            for a in e.get("attendees", []))]
-    if query:
-        q = query.lower()
-        events = [e for e in events if q in e["title"].lower() or q in (e.get("notes") or "").lower()]
-    events, paging = page(events, offset, limit)
+    rows = [e for e in get_db().get_calendar_events(start, end) if event_matches(e, person, query)]
+    events, paging = page([meeting_view(e) for e in rows[:MAX_RESULTS]], offset, limit)
     return {"range": f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}", "person_filter": person,
             "query": query, "meetings": events, **paging}
 

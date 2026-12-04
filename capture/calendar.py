@@ -136,9 +136,10 @@ def read_events(start: datetime, end: datetime) -> list[dict]:
 _warned = False
 
 
-def sync_calendar(db, now: Optional[datetime] = None) -> int:
-    """Replace the stored events of the window around today. Returns how
-    many are stored for it, or 0 without calendar access."""
+def sync_calendar(db, retention_days: int = 0, now: Optional[datetime] = None) -> int:
+    """Replace the stored events of the window around today, starting no
+    earlier than `retention_days` ago (0 = no limit). Returns how many are
+    stored for it, or 0 without calendar access."""
     global _warned
     if access() != "granted":
         if not _warned:
@@ -148,5 +149,7 @@ def sync_calendar(db, now: Optional[datetime] = None) -> int:
         return 0
     now = now or datetime.now()
     start = datetime.combine((now - timedelta(days=DAYS_BACK)).date(), datetime.min.time())
+    if retention_days > 0:
+        start = max(start, now - timedelta(days=retention_days))
     end = datetime.combine((now + timedelta(days=DAYS_AHEAD + 1)).date(), datetime.min.time())
     return db.replace_calendar_events(start, end, read_events(start, end))

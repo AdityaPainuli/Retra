@@ -198,7 +198,7 @@ class CaptureDaemon:
                     log.warning(f"Git commit sync failed: {e}")
             if sources.calendar:
                 try:
-                    sync_calendar(self.db)
+                    sync_calendar(self.db, retention_days=retention)
                 except Exception as e:
                     log.warning(f"Calendar sync failed: {e}")
         finally:

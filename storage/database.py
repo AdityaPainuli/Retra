@@ -865,11 +865,11 @@ class Database:
     # ── Calendar ──────────────────────────────────────────────────
 
     def replace_calendar_events(self, start: datetime, end: datetime, events: list[dict]) -> int:
-        """Make the stored events starting in [start, end) exactly `events`.
-        Returns how many are stored."""
+        """Make the stored events overlapping [start, end) exactly `events`
+        (the calendar is asked for the same overlap). Returns how many."""
         with self._conn() as conn:
-            conn.execute("DELETE FROM calendar_events WHERE start >= ? AND start < ?",
-                         (start.isoformat(), end.isoformat()))
+            conn.execute('DELETE FROM calendar_events WHERE start < ? AND "end" > ?',
+                         (end.isoformat(), start.isoformat()))
             if events:
                 cols = list(events[0])
                 names = ", ".join(f'"{c}"' for c in cols)  # "end" is a keyword
@@ -1232,7 +1232,7 @@ class Database:
 
     def cleanup_old_data(self, event_retention_days: int = 0) -> list[str]:
         """Delete activity older than its retention period. 0 means keep forever.
-        Screenshot rows (screen text), agent sessions and git commits count as activity. Returns the image
+        Screenshot rows (screen text), agent sessions, git commits and calendar events count as activity. Returns the image
         paths of deleted screenshot rows that still had one, for the caller
         to delete (usually none: images are purged much sooner)."""
         with self._conn() as conn:
@@ -1251,4 +1251,5 @@ class Database:
             conn.execute("DELETE FROM agent_sessions WHERE ended_at < ?", (cutoff,))
             # Its delete trigger drops the commits' search entries too.
             conn.execute("DELETE FROM git_commits WHERE committed_at < ?", (cutoff,))
+            conn.execute('DELETE FROM calendar_events WHERE "end" < ?', (cutoff,))
         return images

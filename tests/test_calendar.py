@@ -106,3 +106,65 @@ def test_helper_json_becomes_a_row():
     }, "now")
     assert row["event_id"] == "X1@2026-11-05T10:00:00" and row["start"] == "2026-11-05T10:00:00"
     assert row["meet_code"] == "abc-defg-hij" and row["my_status"] == "tentative"
+
+
+def test_a_blocked_attendee_or_note_makes_the_event_time_only(retra):
+    _db().replace_calendar_events(at(0), at(23), [
+        event("a", "Weekly", at(10), at(11), [("Banker", "rm@chase.com")]),
+        event("b", "Sync", at(12), at(13), notes="see chase.com statement"),
+    ])
+    day = DAY.isoformat()
+    got = _call(retra, "meetings", {"since": day, "until": day})["meetings"]
+    assert [m["title"] for m in got] == ["[private]", "[private]"] and "attendees" not in got[0]
+    assert _call(retra, "meetings", {"since": day, "until": day, "person": "banker"})["meetings"] == []
+
+
+def test_links_lose_their_passwords_everywhere(retra):
+    e = event("a", "Client call", at(10), at(11), notes="Join https://zoom.us/j/123?pwd=secret#x now")
+    e["location"] = "https://us02web.zoom.us/j/123?pwd=secret"
+    _db().replace_calendar_events(at(0), at(23), [e])
+    day = DAY.isoformat()
+    m = _call(retra, "meetings", {"since": day, "until": day})["meetings"][0]
+    assert m["location"] == "https://us02web.zoom.us/j/123" and "pwd" not in m["notes"]
+    assert "pwd" not in json.dumps(_call(retra, "day_summary", {"day": day})["meetings"])
+
+
+def test_filters_see_organizer_email_and_all_of_the_notes(retra):
+    e = event("a", "Review", at(10), at(11), notes="x" * 900 + " budget")
+    e["organizer"] = json.dumps({"name": "Pietro", "email": "pietro@acme.com", "status": "accepted", "me": False})
+    _db().replace_calendar_events(at(0), at(23), [e])
+    day = DAY.isoformat()
+    assert _call(retra, "meetings", {"since": day, "until": day, "person": "acme.com"})["meetings"]
+    assert _call(retra, "meetings", {"since": day, "until": day, "query": "budget"})["meetings"]
+
+
+def test_paging_stops_at_the_result_cap(retra):
+    from mcp_server.store import MAX_RESULTS
+    _db().replace_calendar_events(at(0), at(23), [
+        event(f"e{i}", f"M{i}", at(0) + timedelta(seconds=i), at(0) + timedelta(seconds=i + 1))
+        for i in range(MAX_RESULTS + 50)])
+    day = DAY.isoformat()
+    got = _call(retra, "meetings", {"since": day, "until": day, "limit": 50, "offset": MAX_RESULTS - 50})
+    assert got["has_more"] is False and len(got["meetings"]) == 50
+
+
+def test_a_deleted_event_that_started_before_the_window_is_removed(tmp_path):
+    db = Database(tmp_path / "retra.db")
+    db.replace_calendar_events(at(0), at(23), [event("trip", "Offsite", at(9) - timedelta(days=2), at(18))])
+    db.replace_calendar_events(at(0), at(23), [])
+    assert db.get_calendar_events(at(0) - timedelta(days=5), at(23)) == []
+
+
+def test_retention_limits_sync_and_cleanup(tmp_path, monkeypatch):
+    db = Database(tmp_path / "retra.db")
+    now = datetime.now()
+    asked = []
+    monkeypatch.setattr(calendar, "access", lambda: "granted")
+    monkeypatch.setattr(calendar, "read_events", lambda s, e: asked.append(s) or [])
+    calendar.sync_calendar(db, retention_days=3, now=now)
+    assert asked[0] >= now - timedelta(days=3)
+
+    db.replace_calendar_events(now - timedelta(days=30), now, [
+        event("old", "Old", now - timedelta(days=20), now - timedelta(days=20) + timedelta(hours=1))])
+    db.cleanup_old_data(event_retention_days=7)
+    assert db.get_calendar_events(now - timedelta(days=30), now) == []
