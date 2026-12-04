@@ -43,3 +43,13 @@ auto_open = true
 claude_code = true                      # read Claude Code session logs (prompts, recaps, files changed)
 claude_code_dir = "~/.claude/projects"
 calendar = true                         # read macOS Calendar events (who, when, meeting link) on-device
+
+# Meeting transcripts: one [[sources.transcripts]] entry per place, as many as you like.
+# A Google account (connect it first with `python main.py drive-connect`):
+# [[sources.transcripts]]
+# kind = "google_drive"
+# account = "you@work.com"
+# A synced folder (iCloud, Dropbox, OneDrive, a Zoom export folder): .txt .md .vtt .srt .docx
+# [[sources.transcripts]]
+# kind = "folder"
+# path = "~/Library/Mobile Documents/com~apple~CloudDocs/Transcripts"
