@@ -269,6 +269,10 @@ class SourcesConfig:
     # {"kind": "google_drive", "account": "you@work.com"} or
     # {"kind": "folder", "path": "~/Dropbox/Transcripts"}.
     transcripts: list = field(default_factory=list)
+    # Commitments ledger (export/commitments.py): every few hours, new
+    # transcripts, sessions, mail/chat screen text and event notes are read
+    # by headless Claude Code (`claude -p`, on your subscription).
+    commitments: bool = True
 
     @property
     def resolved_claude_code_dir(self) -> Path:

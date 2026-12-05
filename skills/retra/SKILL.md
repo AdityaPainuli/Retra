@@ -124,6 +124,15 @@ One transcript's text with its `meeting`. Long transcripts come in pages; read o
 - `transcript_id`: an `id` from `transcripts`, or a meeting's `transcript_id`
 - `offset` (default 0): text over 12000 characters is cut and carries `next_offset`
 
+### commitments
+The commitments ledger: promises between you and other people, found every few hours in meeting transcripts, Claude Code sessions, mail and chat screen text and calendar notes. Each has `direction` (`mine`: you owe it; `theirs`: someone owes you), `who`, `what`, `due`, `status` and `evidence` (the quoted words, their `source` as a `retra://` reference, and when). Overdue and soonest due first, with an `overdue` count. Use it for "what do I owe X", "what's X waiting on from me", "who owes me something" and before a meeting with someone. A model found these, so read the quote before acting on one.
+- `status`: `open` (default), `done`, `dropped` or `all`
+- `person`: part of `who`
+- `direction`: `mine` or `theirs`
+- `query`: part of `what`
+- `limit` (default 20, max 50)
+- `offset` (default 0): where the page starts, from `next_offset`
+
 ### facts
 Facts the wiki holds about a project, person or topic, newest first. Each has `valid_from` (the day it became true), `confidence`, the `evidence` it cites (`status` is `ok`, `changed` since the fact was written, or `gone`), and `replaced`: earlier values with the day each stopped holding. Use it for "what did I decide about X, and did it change?". `confidence` is `confirmed` (seen on 2+ days or in 2+ kinds of record), `source-backed` (one session or day), `watchlist` (only a window title or screen text, once: say "unconfirmed") or `contested` (records disagree: give both sides). Evidence that is `changed` or `gone` means the fact may be out of date; check the raw tools.
 - `subject`: project slug (`retra`), person, or `project/topic` key (`retra/launch-date`). A project also returns its topic keys.
