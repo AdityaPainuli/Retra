@@ -129,6 +129,7 @@ SMOKE_CALLS = {
     "meetings": {},
     "transcripts": {},
     "transcript": {"transcript_id": "folder:/t#standup.txt"},
+    "commitments": {},
 }
 
 

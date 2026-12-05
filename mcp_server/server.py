@@ -24,6 +24,7 @@ from mcp.types import ToolAnnotations
 from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
+    commitment_is_private,
     active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
     HL_END, HL_START, MAX_RESULTS, event_matches, get_db, label, load_spans, meeting_view, minutes, page,
     parse_day, parse_when, project_breakdown, redact_highlighted, redact_text, session_is_private, short, timeline,
@@ -53,7 +54,8 @@ mcp = MCPServer(
         "and facts for what the wiki holds true about a project or topic, "
         "when it became true and what it replaced (as_of for a past day), and meetings for "
         "calendar events: who, when, the meeting link (person= for meetings with someone), "
-        "transcripts to find what was said in meetings and transcript to read one.\n\n"
+        "transcripts to find what was said in meetings and transcript to read one, and commitments for what the "
+        "user promised people and what they owe the user.\n\n"
         "How to use it: start broad (recent_work, coding_sessions), then search, then "
         "fetch detail (day_summary, wiki_page with sections). Wiki facts may carry "
         "a confidence label: say 'unconfirmed' for #watchlist facts and give both sides of "
@@ -644,6 +646,50 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
                            for e in rows], offset, limit)
     return {"range": f"{start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M}", "person_filter": person,
             "query": query, "meetings": events, **paging}
+
+
+def commitment_view(c: dict, evidence: list[dict]) -> dict:
+    """A ledger row as agents see it (rows from blocked sources are left
+    out before this; quotes naming a blocked app or URL are dropped)."""
+    return {"id": c["id"], "direction": c["direction"], "who": redact_text(c["who"]) or "[private]",
+            "what": redact_text(c["what"]) or "[private]", "due": c["due"], "due_text": c["due_text"],
+            "status": c["status"], "made_at": c["made_at"], "last_seen": c["last_seen"], "closed_at": c["closed_at"],
+            "evidence": [{"kind": e["kind"], "source": e["source_ref"], "at": e["at"],
+                          "quote": redact_text(e["quote"]) if e["quote"] else None} for e in evidence]}
+
+
+@tool("commitments")
+def commitments(status: Optional[str] = "open", person: Optional[str] = None, direction: Optional[str] = None,
+                query: Optional[str] = None, limit: int = 20, offset: int = 0) -> dict:
+    """The commitments ledger: promises between the user and other people,
+    found in meeting transcripts, Claude Code sessions, mail and chat
+    screen text, and calendar notes. Each has `direction` ('mine': the user
+    owes it; 'theirs': someone owes the user), `who`, `what`, `due`
+    (YYYY-MM-DD) and `evidence`: the quoted words with their source
+    (retra://transcript/..., retra://session/..., retra://screen/...,
+    retra://event/...) and when; read a transcript with `transcript`.
+    Overdue and soonest due first. `status`: open (default), done, dropped
+    or all. `person` keeps items whose who contains it ('what did I promise
+    X': person=X, direction='mine'). `query` keeps items whose what
+    contains it. Found by a model reading the sources every few hours, so
+    check the quote before acting on one. When `has_more` is true, call
+    again with offset=`next_offset`."""
+    if status not in ("open", "done", "dropped", "all", None):
+        return {"error": "status is open, done, dropped or all"}
+    if direction not in ("mine", "theirs", None):
+        return {"error": "direction is mine or theirs"}
+    limit = max(1, min(limit, 50))
+    rows = get_db().get_commitments(status=None if status in ("all", None) else status, limit=MAX_RESULTS * 5)
+    p, q = (person or "").lower(), (query or "").lower()
+    rows = [c for c in rows if (not direction or c["direction"] == direction) and p in c["who"].lower()
+            and q in c["what"].lower()]
+    evidence = get_db().get_commitment_evidence([c["id"] for c in rows])
+    rows = [c for c in rows if not commitment_is_private(get_db(), c, evidence.get(c["id"], []))][:MAX_RESULTS]
+    items, paging = page(rows, offset, limit)
+    today = date.today().isoformat()
+    return {"status": status or "all", "person_filter": person, "direction": direction, "query": query,
+            "overdue": sum(1 for c in rows if c["status"] == "open" and c["due"] and c["due"] < today),
+            "commitments": [commitment_view(c, evidence.get(c["id"], [])) for c in items], **paging}
 
 
 def _meeting_brief(e: Optional[dict]) -> Optional[dict]:

@@ -27,6 +27,9 @@ Usage:
     python main.py drive-connect     Connect a Google account's Drive for meeting transcripts (repeat per account)
     python main.py drive-disconnect <email>  Forget a connected Google account
     python main.py transcripts-sync  Read transcripts from every configured source now
+    python main.py commitments-scan [--days N]  Find new commitments now (headless claude -p)
+    python main.py commitments [--all]  List open commitments (--all: done and dropped too)
+    python main.py commitment-close <id> done|dropped|open  Close (or reopen) a commitment by hand
     python main.py brief [--hook]  Print the session-start brief for this folder (--hook: read a Claude Code hook's JSON from stdin)
     python main.py wiki-eval [--pages N]  Check sampled wiki claims against the raw records
     python main.py agent-eval [--model M] [--runs N]  Score an agent's answers with and without Retra
@@ -322,6 +325,42 @@ def cmd_transcripts_sync():
           f"from {len(sources)} source(s). Problems, if any, are in the log above.")
 
 
+def cmd_commitments_scan(*args: str):
+    from config.settings import DB_PATH
+    from export.commitments import scan
+    from storage.database import Database
+    days = int(_flag(args, "--days", "0")) or None
+    stats = scan(Database(DB_PATH), days=days)
+    print(f"[Retra] Read {stats['units']} new or changed source(s) in {stats['batches']} batch(es): "
+          f"{stats['added']} commitment(s) found or seen again, {stats['completed']} marked done"
+          + (f", {stats['failed']} batch(es) failed (see the log above)" if stats["failed"] else ""))
+
+
+def cmd_commitments(*args: str):
+    from config.settings import DB_PATH
+    from storage.database import Database
+    rows = Database(DB_PATH).get_commitments(status=None if "--all" in args else "open", limit=500)
+    if not rows:
+        print("[Retra] No commitments yet. Run `python main.py commitments-scan`.")
+        return
+    for c in rows:
+        arrow = "I owe" if c["direction"] == "mine" else "owes me"
+        who = f"{arrow} {c['who']}" if c["direction"] == "mine" else f"{c['who']} {arrow}"
+        due = f"  due {c['due']}" if c["due"] else ""
+        status = "" if c["status"] == "open" else f"  [{c['status']}]"
+        print(f"#{c['id']:<4} {who}: {c['what']}{due}{status}  (since {c['made_at'][:10]})")
+
+
+def cmd_commitment_close(cid: str, status: str):
+    from config.settings import DB_PATH
+    from storage.database import Database
+    if status not in ("done", "dropped", "open") or not cid.isdigit():
+        print("Usage: python main.py commitment-close <id> done|dropped|open")
+        sys.exit(1)
+    changed = Database(DB_PATH).close_commitment(int(cid), status)
+    print(f"[Retra] #{cid} is now {status}." if changed else f"[Retra] #{cid} not found or already {status}.")
+
+
 def cmd_mcp_usage():
     from mcp_server.usage import weekly_report
     print(weekly_report())
@@ -591,6 +630,9 @@ COMMANDS = {
     "drive-connect": cmd_drive_connect,
     "drive-disconnect": cmd_drive_disconnect,
     "transcripts-sync": cmd_transcripts_sync,
+    "commitments-scan": cmd_commitments_scan,
+    "commitments": cmd_commitments,
+    "commitment-close": cmd_commitment_close,
     "wiki-eval": cmd_wiki_eval,
     "agent-eval": cmd_agent_eval,
     "install": cmd_install,
@@ -611,13 +653,18 @@ def main():
         sys.exit(1)
 
     # Pass extra args to commands that accept them
-    if command in ("compile", "wiki-eval", "agent-eval", "brief"):
+    if command in ("compile", "wiki-eval", "agent-eval", "brief", "commitments-scan", "commitments"):
         COMMANDS[command](*sys.argv[2:])
     elif command == "drive-disconnect":
         if len(sys.argv) < 3:
             print("Usage: python main.py drive-disconnect <email>")
             sys.exit(1)
         cmd_drive_disconnect(sys.argv[2])
+    elif command == "commitment-close":
+        if len(sys.argv) < 4:
+            print("Usage: python main.py commitment-close <id> done|dropped|open")
+            sys.exit(1)
+        cmd_commitment_close(sys.argv[2], sys.argv[3])
     elif command in ("journal", "wiki-diff") and len(sys.argv) > 2:
         COMMANDS[command](sys.argv[2])
     elif command == "install" and len(sys.argv) > 2:

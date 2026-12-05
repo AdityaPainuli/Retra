@@ -43,6 +43,7 @@ auto_open = true
 claude_code = true                      # read Claude Code session logs (prompts, recaps, files changed)
 claude_code_dir = "~/.claude/projects"
 calendar = true                         # read macOS Calendar events (who, when, meeting link) on-device
+commitments = true                      # every 3h, find promises in transcripts, sessions, mail/chat, event notes (claude -p)
 
 # Meeting transcripts: one [[sources.transcripts]] entry per place, as many as you like.
 # A Google account (connect it first with `python main.py drive-connect`):
