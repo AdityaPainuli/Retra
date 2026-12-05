@@ -1075,23 +1075,31 @@ class Database:
 
     @staticmethod
     def _fingerprint(direction: str, who: str, what: str) -> str:
-        norm = lambda t: " ".join(re.findall(r"[a-z0-9]+", t.lower()))
+        norm = lambda t: " ".join(re.findall(r"[^\W_]+", t.lower()))
         return f"{direction}|{norm(who)}|{norm(what)}"
 
     def record_commitment(self, direction: str, who: str, what: str, due: Optional[str], due_text: Optional[str],
                           same_as: Optional[int], source_ref: str, source_kind: str, quote: str,
                           at: datetime) -> int:
-        """Add a commitment, or note it was seen again (same id, or the same
-        open promise in other words). Returns its id."""
+        """Add a commitment, or note it was seen again: the id the model
+        named (open or closed), the same open promise in other words, or a
+        closed one this source already backed (an edited transcript or a
+        session's later messages read again). Returns its id."""
         fp = self._fingerprint(direction, who, what)
         stamp = at.isoformat(timespec="seconds")
+        base_ref = source_ref.split("?part=")[0].split("&part=")[0]
         with self._conn() as conn:
+            # Lock before looking, so two scans can't both miss and insert.
+            conn.execute("BEGIN IMMEDIATE")
             row = None
             if same_as:
-                row = conn.execute("SELECT id, due FROM commitments WHERE id = ? AND status = 'open'",
-                                   (same_as,)).fetchone()
+                row = conn.execute("SELECT id, due FROM commitments WHERE id = ?", (same_as,)).fetchone()
             row = row or conn.execute("SELECT id, due FROM commitments WHERE fingerprint = ? AND status = 'open'",
                                       (fp,)).fetchone()
+            row = row or conn.execute(
+                "SELECT c.id, c.due FROM commitments c JOIN commitment_evidence e ON e.commitment_id = c.id "
+                "WHERE c.fingerprint = ? AND (e.source_ref = ? OR e.source_ref LIKE ? OR e.source_ref LIKE ?) "
+                "ORDER BY c.id DESC LIMIT 1", (fp, base_ref, base_ref + "?part=%", base_ref + "&part=%")).fetchone()
             if row is None:
                 cid = conn.execute(
                     "INSERT INTO commitments (direction, who, what, due, due_text, fingerprint, made_at, last_seen) "
@@ -1112,6 +1120,7 @@ class Database:
         'open'). Returns whether anything changed."""
         stamp = (at or datetime.now()).isoformat(timespec="seconds")
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # a concurrent close sees this one
             row = conn.execute("SELECT status FROM commitments WHERE id = ?", (cid,)).fetchone()
             if row is None or row["status"] == status or (status != "open" and row["status"] != "open"):
                 return False
@@ -1150,6 +1159,14 @@ class Database:
         for r in rows:
             out.setdefault(r["commitment_id"], []).append(dict(r))
         return out
+
+    def last_commitment_scan(self) -> Optional[datetime]:
+        try:
+            with self._conn() as conn:
+                r = conn.execute("SELECT MAX(scanned_at) FROM commitment_scans").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return datetime.fromisoformat(r[0]) if r and r[0] else None
 
     def commitment_scan_digest(self, source_ref: str) -> Optional[str]:
         with self._conn() as conn:

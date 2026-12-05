@@ -604,6 +604,8 @@ class CaptureDaemon:
 
         # Let an in-flight OCR finish so its row isn't left half-done.
         self._ocr_pool.shutdown(wait=True, cancel_futures=True)
+        # A running scan sees `running` is false and kills its claude process within a second.
+        self._commitments_pool.shutdown(wait=True, cancel_futures=True)
         self._sources_pool.shutdown(wait=True, cancel_futures=True)
         log.info("Capture daemon stopped")
 

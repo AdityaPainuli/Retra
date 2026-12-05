@@ -380,6 +380,44 @@ def transcript_is_private(t: dict, event: Optional[dict] = None) -> bool:
     return event_is_private(event) if event else bool(t.get("event_id"))
 
 
+_PART_RE = re.compile(r"[?&]part=\d+$")
+
+
+def source_is_private(db, ref: Optional[str]) -> bool:
+    """Whether a retra:// source a commitment cites is blocked now. A
+    source that's gone (deleted, or past retention) doesn't hide it."""
+    if not ref or not ref.startswith("retra://"):
+        return False
+    kind, _, rest = ref[len("retra://"):].partition("/")
+    rest = _PART_RE.sub("", rest)
+    if kind == "transcript":
+        t = db.get_transcript(rest)
+        if not t:
+            return False
+        event = db.get_calendar_events_by_id([t["event_id"]]).get(t["event_id"]) if t.get("event_id") else None
+        return transcript_is_private(t, event)
+    if kind == "event":
+        e = db.get_calendar_events_by_id([rest]).get(rest)
+        return bool(e) and event_is_private(e)
+    with db._conn() as conn:
+        if kind == "session":
+            r = conn.execute("SELECT cwd, project, repo, title FROM agent_sessions WHERE session_id = ?",
+                             (rest.split("?", 1)[0],)).fetchone()
+            return bool(r) and session_is_private(dict(r))
+        if kind == "screen" and rest.isdigit():
+            r = conn.execute("SELECT app_name, window_title FROM screenshots WHERE id = ?", (int(rest),)).fetchone()
+            return bool(r) and is_private(r["app_name"], r["window_title"] or "")
+    return False
+
+
+def commitment_is_private(db, c: dict, evidence: list[dict]) -> bool:
+    """A commitment naming a blocked app or URL, or backed by any source
+    that's blocked now (the blocklist may be newer than the ledger)."""
+    if any((redact_text(c.get(k)) or "") != (c.get(k) or "") for k in ("who", "what", "due_text")):
+        return True
+    return any(source_is_private(db, e.get("source_ref")) for e in evidence)
+
+
 def visible_transcript_id(event: dict, t: Optional[dict]) -> Optional[str]:
     """The transcript id to show on a meeting, if both are visible."""
     return t["id"] if t and not transcript_is_private(t, event) else None

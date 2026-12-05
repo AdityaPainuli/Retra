@@ -24,6 +24,7 @@ from mcp.types import ToolAnnotations
 from config.settings import get_settings
 from export import claims
 from mcp_server.store import (
+    commitment_is_private,
     active_hours, app_breakdown, category_breakdown, commit_is_private, compact_url, filter_project,
     HL_END, HL_START, MAX_RESULTS, event_matches, get_db, label, load_spans, meeting_view, minutes, page,
     parse_day, parse_when, project_breakdown, redact_highlighted, redact_text, session_is_private, short, timeline,
@@ -648,8 +649,8 @@ def meetings(since: Optional[str] = None, until: Optional[str] = None, person: O
 
 
 def commitment_view(c: dict, evidence: list[dict]) -> dict:
-    """A ledger row as agents see it: lines naming a blocked app or URL are
-    dropped (the blocklist may be newer than the row)."""
+    """A ledger row as agents see it (rows from blocked sources are left
+    out before this; quotes naming a blocked app or URL are dropped)."""
     return {"id": c["id"], "direction": c["direction"], "who": redact_text(c["who"]) or "[private]",
             "what": redact_text(c["what"]) or "[private]", "due": c["due"], "due_text": c["due_text"],
             "status": c["status"], "made_at": c["made_at"], "last_seen": c["last_seen"], "closed_at": c["closed_at"],
@@ -681,9 +682,10 @@ def commitments(status: Optional[str] = "open", person: Optional[str] = None, di
     rows = get_db().get_commitments(status=None if status in ("all", None) else status, limit=MAX_RESULTS * 5)
     p, q = (person or "").lower(), (query or "").lower()
     rows = [c for c in rows if (not direction or c["direction"] == direction) and p in c["who"].lower()
-            and q in c["what"].lower()][:MAX_RESULTS]
+            and q in c["what"].lower()]
+    evidence = get_db().get_commitment_evidence([c["id"] for c in rows])
+    rows = [c for c in rows if not commitment_is_private(get_db(), c, evidence.get(c["id"], []))][:MAX_RESULTS]
     items, paging = page(rows, offset, limit)
-    evidence = get_db().get_commitment_evidence([c["id"] for c in items])
     today = date.today().isoformat()
     return {"status": status or "all", "person_filter": person, "direction": direction, "query": query,
             "overdue": sum(1 for c in rows if c["status"] == "open" and c["due"] and c["due"] < today),

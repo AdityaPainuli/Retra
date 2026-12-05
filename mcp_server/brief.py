@@ -20,7 +20,7 @@ from typing import Optional
 
 from mcp_server.status import status as retra_status
 from mcp_server.store import (
-    MAX_RESULTS, commit_is_private, get_db, load_spans, meeting_view, project_breakdown, redact_text,
+    MAX_RESULTS, commitment_is_private, commit_is_private, get_db, load_spans, meeting_view, project_breakdown, redact_text,
     visible_transcript_id,
     session_is_private, short,
 )
@@ -129,7 +129,8 @@ def _commitments_section(today: date, now: datetime) -> list[str]:
     """Open commitments with people in today's upcoming meetings, then
     overdue and soon-due ones."""
     open_items = get_db().get_commitments(status="open", limit=500)
-    open_items = [c for c in open_items if redact_text(c["what"]) == c["what"] and redact_text(c["who"]) == c["who"]]
+    evidence = get_db().get_commitment_evidence([c["id"] for c in open_items])
+    open_items = [c for c in open_items if not commitment_is_private(get_db(), c, evidence.get(c["id"], []))]
     if not open_items:
         return []
     stamp = now.strftime("%Y-%m-%d %H:%M")

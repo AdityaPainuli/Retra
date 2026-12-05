@@ -28,7 +28,9 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -36,7 +38,8 @@ from typing import Callable, Optional
 
 from config.settings import DATA_DIR
 from mcp_server.store import (
-    event_is_private, event_notes, is_private, redact_text, session_is_private, transcript_is_private,
+    commitment_is_private, event_is_private, event_notes, is_private, redact_text, session_is_private,
+    transcript_is_private,
 )
 
 log = logging.getLogger("retra")
@@ -67,10 +70,16 @@ class Unit:
 
 # ── Units ────────────────────────────────────────────────────────
 
-def _transcript_units(db, since: datetime) -> list[Unit]:
+def _transcript_units(db, since: datetime, changed_since: Optional[datetime] = None) -> list[Unit]:
+    """Transcripts of meetings since `since`, and any older one synced
+    (new or edited) since `changed_since`."""
+    with db._conn() as conn:
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM transcripts WHERE started_at >= ? OR synced_at >= ? ORDER BY started_at LIMIT 1000",
+            (since.isoformat(), (changed_since or since).isoformat()))]
     out = []
-    for t in db.get_transcripts(since, datetime.now() + timedelta(days=1), 500):
-        full = db.get_transcript(t["id"])
+    for tid in ids:
+        full = db.get_transcript(tid)
         event = _event(db, full.get("event_id"))
         if transcript_is_private(full, event):
             continue
@@ -89,7 +98,7 @@ def _transcript_units(db, since: datetime) -> list[Unit]:
     return out
 
 
-def _session_units(db, since: datetime) -> list[Unit]:
+def _session_units(db, since: datetime, changed_since: Optional[datetime] = None) -> list[Unit]:
     with db._conn() as conn:
         sessions = [dict(r) for r in conn.execute(
             "SELECT session_id, title, project, cwd, repo FROM agent_sessions WHERE ended_at >= ?",
@@ -107,10 +116,15 @@ def _session_units(db, since: datetime) -> list[Unit]:
             for day, msgs in by_day.items():
                 lines = [f"[{m['timestamp'][11:16]}] {'Me' if m['kind'] == 'prompt' else 'Agent recap'}: "
                          f"{redact_text(m['text']) or ''}" for m in msgs]
-                text = "\n".join(lines)[:UNIT_CHARS]
-                out.append(Unit(f"retra://session/{s['session_id']}?day={day}", "session",
-                                datetime.fromisoformat(msgs[0]["timestamp"]),
-                                f'Claude Code session "{s["title"]}" in {s["project"] or s["cwd"]}, {day}', text))
+                # The whole day, in parts: a later message changes only the last part.
+                text = "\n".join(lines)
+                parts = range(0, max(len(text), 1), UNIT_CHARS)
+                for n, i in enumerate(parts, 1):
+                    tag = f" (part {n})" if len(parts) > 1 else ""
+                    out.append(Unit(f"retra://session/{s['session_id']}?day={day}" + (f"&part={n}" if tag else ""),
+                                    "session", datetime.fromisoformat(msgs[0]["timestamp"]),
+                                    f'Claude Code session "{s["title"]}" in {s["project"] or s["cwd"]}, {day}{tag}',
+                                    text[i:i + UNIT_CHARS]))
     return out
 
 
@@ -119,7 +133,7 @@ def _is_mail_or_chat(app: str, title: str) -> bool:
     return any(x in a for x in MAIL_CHAT_APPS) or any(x in t for x in MAIL_CHAT_TITLES)
 
 
-def _screen_units(db, since: datetime) -> list[Unit]:
+def _screen_units(db, since: datetime, changed_since: Optional[datetime] = None) -> list[Unit]:
     try:
         with db._conn() as conn:
             rows = conn.execute(
@@ -152,7 +166,7 @@ def _event(db, event_id: Optional[str]) -> Optional[dict]:
                  if e["event_id"] == event_id), None)
 
 
-def _event_units(db, since: datetime) -> list[Unit]:
+def _event_units(db, since: datetime, changed_since: Optional[datetime] = None) -> list[Unit]:
     out = []
     for e in db.get_calendar_events(since, datetime.now() + timedelta(days=14)):
         if not e.get("notes") or event_is_private(e):
@@ -184,6 +198,8 @@ SCHEMA = {
             "due_text": {"type": ["string", "null"]},
             "quote": {"type": "string"},
             "same_as": {"type": ["integer", "null"]},
+            "done_unit": {"type": ["string", "null"]},
+            "done_quote": {"type": ["string", "null"]},
         }, "required": ["unit", "direction", "who", "what", "quote"]}},
         "completed": {"type": "array", "items": {"type": "object", "properties": {
             "id": {"type": "integer"}, "unit": {"type": "string"}, "quote": {"type": "string"},
@@ -208,6 +224,7 @@ Find commitments in the units below:
 - due: YYYY-MM-DD if a date or day is said, resolved against the unit's date; else null. due_text: the words used ("by Friday").
 - quote: the exact words from the unit that show it, copied character for character, at most 200 characters.
 - same_as: the ledger id if it's a commitment already in the ledger (say so even if worded differently), else null.
+- done_unit, done_quote: if a unit below shows this commitment was done, that unit's id and the exact words; else null.
 
 Also list in "completed" ledger items a unit shows were done (sent, shipped, "thanks for the deck"), with a quote.
 
@@ -230,18 +247,38 @@ def claude_bin() -> str:
     raise RuntimeError("claude CLI not found: install Claude Code")
 
 
-def run_claude(text: str, model: str = "sonnet") -> dict:
+class Stopped(Exception):
+    pass
+
+
+def run_claude(text: str, should_stop: Callable[[], bool] = lambda: False, model: str = "sonnet") -> dict:
     """One headless Claude Code call with structured output, no tools, no
-    saved session, and no session-start brief."""
+    saved session, and no session-start brief. Killed if `should_stop`
+    turns true (the daemon is stopping) or it runs past RUN_TIMEOUT."""
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [claude_bin(), "-p", "--output-format", "json", "--model", model, "--tools", "",
            "--no-session-persistence", "--json-schema", json.dumps(SCHEMA)]
-    proc = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=RUN_TIMEOUT,
-                          cwd=WORK_DIR, env={**os.environ, "RETRA_NO_BRIEF": "1"})
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            cwd=WORK_DIR, env={**os.environ, "RETRA_NO_BRIEF": "1"}, start_new_session=True)
+    deadline, pending = time.monotonic() + RUN_TIMEOUT, text
+    while True:
+        try:
+            stdout, stderr = proc.communicate(input=pending, timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            pending = None  # already sent
+            if should_stop() or time.monotonic() > deadline:
+                # The whole group: claude's own children hold the pipes open too.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
+                raise Stopped("stopped") if should_stop() else RuntimeError(f"claude took over {RUN_TIMEOUT}s")
     try:
-        out = json.loads(proc.stdout)
+        out = json.loads(stdout)
     except json.JSONDecodeError:
-        raise RuntimeError(proc.stderr.strip()[-300:] or f"claude exited {proc.returncode}")
+        raise RuntimeError(stderr.strip()[-300:] or f"claude exited {proc.returncode}")
     if out.get("is_error"):
         raise RuntimeError(str(out.get("result"))[:300])
     result = out.get("structured_output")
@@ -279,10 +316,15 @@ def apply(db, units: list[Unit], result: dict) -> tuple[int, int]:
         if not u or not who or not what or c.get("direction") not in ("mine", "theirs") \
                 or not quote_found(c.get("quote", ""), u.text):
             continue
-        db.record_commitment(direction=c["direction"], who=who, what=what, due=_due(c.get("due")),
-                             due_text=c.get("due_text"), same_as=c.get("same_as"), source_ref=u.ref,
-                             source_kind=u.kind, quote=c["quote"].strip()[:300], at=u.when)
+        cid = db.record_commitment(direction=c["direction"], who=who, what=what, due=_due(c.get("due")),
+                                   due_text=c.get("due_text"), same_as=c.get("same_as"), source_ref=u.ref,
+                                   source_kind=u.kind, quote=c["quote"].strip()[:300], at=u.when)
         added += 1
+        # Done later in the same batch: the model couldn't know the new id.
+        d = by_id.get(c.get("done_unit") or "")
+        if d and quote_found(c.get("done_quote") or "", d.text) and \
+                db.close_commitment(cid, "done", source_ref=d.ref, quote=c["done_quote"].strip()[:300], at=d.when):
+            done += 1
     for c in result.get("completed", []):
         u = by_id.get(c.get("unit"))
         if u and quote_found(c.get("quote", ""), u.text) and \
@@ -311,11 +353,33 @@ def my_name() -> str:
     return name.split()[0] if name else "the user"
 
 
+def _visible_open(db) -> list[dict]:
+    """Open commitments whose sources are all still visible."""
+    items = db.get_commitments(status="open", limit=5000)
+    evidence = db.get_commitment_evidence([c["id"] for c in items])
+    return [c for c in items if not commitment_is_private(db, c, evidence.get(c["id"], []))]
+
+
+def ledger_for(batch: list[Unit], open_items: list[dict]) -> list[dict]:
+    """The open items to show with a batch: those whose person the batch
+    mentions first, then the rest by due date, up to MAX_OPEN_IN_PROMPT."""
+    text = "\n".join(u.label + "\n" + u.text for u in batch).lower()
+
+    def named(c: dict) -> bool:
+        who = c["who"].lower()
+        return who in text or any(len(w) > 2 and w in text for w in re.findall(r"[^\W_]+", who))
+    return sorted(open_items, key=lambda c: not named(c))[:MAX_OPEN_IN_PROMPT]
+
+
 def scan(db, sources: tuple[str, ...] = tuple(UNIT_SOURCES), days: Optional[int] = None,
-         llm: Callable[[str], dict] = run_claude, should_stop: Callable[[], bool] = lambda: False) -> dict:
-    """Read new and changed units, update the ledger. Returns counts."""
+         llm: Callable[[str, Callable[[], bool]], dict] = run_claude, should_stop: Callable[[], bool] = lambda: False) -> dict:
+    """Read new and changed units, update the ledger. Returns counts.
+    Looks back `days` (default FIRST_SCAN_DAYS) by when things were said,
+    plus anything synced since the last scan (a late or edited transcript)."""
     since = datetime.now() - timedelta(days=days or FIRST_SCAN_DAYS)
-    units = [u for kind in sources for u in UNIT_SOURCES[kind](db, since)
+    last = db.last_commitment_scan()
+    changed_since = last - timedelta(hours=1) if last else since
+    units = [u for kind in sources for u in UNIT_SOURCES[kind](db, since, changed_since)
              if u.text.strip() and db.commitment_scan_digest(u.ref) != u.digest]
     units.sort(key=lambda u: u.when)
     stats = {"units": len(units), "batches": 0, "added": 0, "completed": 0, "failed": 0}
@@ -324,7 +388,9 @@ def scan(db, sources: tuple[str, ...] = tuple(UNIT_SOURCES), days: Optional[int]
         if should_stop():
             break
         try:
-            result = llm(prompt(batch, db.get_commitments(status="open", limit=MAX_OPEN_IN_PROMPT), me))
+            result = llm(prompt(batch, ledger_for(batch, _visible_open(db)), me), should_stop)
+        except Stopped:
+            break
         except Exception as e:
             stats["failed"] += 1
             log.warning(f"Commitment scan of {len(batch)} unit(s) failed: {e}")

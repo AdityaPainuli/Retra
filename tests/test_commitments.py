@@ -6,7 +6,11 @@ import asyncio
 import json
 import os
 import re
-from datetime import timedelta
+import threading
+import time
+from datetime import datetime, timedelta
+
+import pytest
 
 from mcp import Client
 
@@ -33,7 +37,7 @@ class FakeLLM:
     def __init__(self, answer):
         self.answer, self.prompts = answer, []
 
-    def __call__(self, prompt):
+    def __call__(self, prompt, should_stop=None):
         self.prompts.append(prompt)
         return self.answer(prompt) if callable(self.answer) else self.answer
 
@@ -120,7 +124,7 @@ def test_login_failure_stops_the_scan_and_retries_later(retra, monkeypatch):
     db = _db()
     monkeypatch.setattr(cm, "BATCH_CHARS", 1)  # one unit per batch
 
-    def fail(prompt):
+    def fail(prompt, should_stop=None):
         raise RuntimeError("Failed to authenticate: OAuth session expired")
     llm = FakeLLM(fail)
     stats = cm.scan(db, llm=llm)
@@ -177,3 +181,118 @@ def test_brief_flags_promises_to_people_in_todays_meetings(retra):
 def test_hook_is_silent_for_retras_own_headless_runs(retra, monkeypatch):
     monkeypatch.setenv("RETRA_NO_BRIEF", "1")
     assert brief.run_hook("{}") == ""
+
+
+# ── Review fixes ───────────────────────────────────────────────────
+
+def test_promises_from_a_source_blocked_later_are_hidden(retra, monkeypatch):
+    from config import settings as settings_mod
+    db = _db()
+    cm.scan(db, llm=FakeLLM(lambda p: {"commitments": [_promise(p)], "completed": []}))
+    assert _call(retra, "commitments", {})["commitments"]
+    monkeypatch.setattr(settings_mod.get_settings().privacy, "blocked_url_patterns", ["/t"])
+    assert _call(retra, "commitments", {})["commitments"] == []
+    assert "Ship the contract test" not in brief.build("/work/retra", now=retra.now)
+    assert cm._visible_open(db) == []
+
+
+def test_non_latin_promises_stay_apart(retra):
+    db = _db()
+    a = db.record_commitment("mine", "王伟", "发送报价", None, None, None, "retra://event/a", "event", "q", retra.now)
+    b = db.record_commitment("mine", "李娜", "安排会议", None, None, None, "retra://event/b", "event", "q", retra.now)
+    assert a != b
+
+
+def test_concurrent_scans_dont_duplicate_or_double_close(retra):
+    db = _db()
+
+    def record():
+        db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://event/a", "event", "q",
+                             retra.now)
+    threads = [threading.Thread(target=record) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    [c] = db.get_commitments()
+    results = []
+    threads = [threading.Thread(target=lambda s=s: results.append(db.close_commitment(c["id"], s)))
+               for s in ("done", "dropped") * 4]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert results.count(True) == 1
+
+
+def test_a_closed_promise_read_again_isnt_reopened_as_new(retra):
+    db = _db()
+    cid = db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://transcript/x?part=1",
+                               "transcript", "q", retra.now)
+    db.close_commitment(cid, "done")
+    # The same transcript, edited and read again.
+    assert db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://transcript/x?part=1",
+                                "transcript", "q", retra.now) == cid
+    # The model names the closed item.
+    assert db.record_commitment("mine", "Anna", "Deck to Anna", None, None, cid, "retra://screen/3", "screen", "q2",
+                                retra.now) == cid
+    assert db.get_commitments() == [] and db.get_commitments("done")[0]["id"] == cid
+    # The same promise made again elsewhere is a new one.
+    assert db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://event/new", "event",
+                                "q3", retra.now) != cid
+
+
+def test_a_promise_and_its_completion_in_one_batch(retra):
+    db = _db()
+    cm.scan(db, llm=FakeLLM(lambda p: {"commitments": [_promise(
+        p, done_unit=_uid(p, "Claude Code session"), done_quote="write the contract test")], "completed": []}))
+    assert db.get_commitments() == [] and len(db.get_commitments("done")) == 1
+
+
+def test_a_long_session_day_is_read_whole_in_parts(retra, monkeypatch):
+    monkeypatch.setattr(cm, "UNIT_CHARS", 200)
+    db = _db()
+    now = retra.now
+    msgs = [((now - timedelta(minutes=40 - i)).isoformat(), "prompt", f"message {i} " + "x" * 40) for i in range(10)]
+    db.save_agent_session({
+        "session_id": "s9", "source": "claude-code", "cwd": "/work/x", "project": "x", "branch": "main",
+        "title": "Long day", "started_at": (now - timedelta(hours=1)).isoformat(), "ended_at": now.isoformat(),
+        "prompt_count": 10, "files": "[]", "prs": "[]", "last_status": None, "last_reply": None,
+        "log_path": "/s9.jsonl", "log_size": 1, "log_mtime": 1.0}, msgs)
+    units = [u for u in cm._session_units(db, now - timedelta(days=1)) if "s9" in u.ref]
+    assert len(units) > 1 and "message 9" in "".join(u.text for u in units)
+    assert all("&part=" in u.ref for u in units)
+
+
+def test_an_old_transcript_synced_late_is_still_read(retra):
+    db = _db()
+    cm.scan(db, llm=FakeLLM({"commitments": [], "completed": []}))
+    old = retra.now - timedelta(days=40)
+    db.save_transcript({
+        "id": "folder:/t#old.txt", "source": "folder:/t", "file_id": "old.txt", "title": "old review",
+        "file_name": "old.txt", "url": None, "started_at": old.isoformat(), "created": old.isoformat(),
+        "modified": retra.now.isoformat(), "event_id": None, "text": "I will send Bo the notes",
+        "synced_at": datetime.now().isoformat(timespec="seconds")})
+    llm = FakeLLM({"commitments": [], "completed": []})
+    cm.scan(db, llm=llm)
+    assert "I will send Bo the notes" in llm.prompts[0]
+
+
+def test_people_in_the_batch_come_first_in_a_long_ledger(retra):
+    db = _db()
+    for i in range(cm.MAX_OPEN_IN_PROMPT + 20):
+        db.record_commitment("mine", f"Person{i}", f"Task {i}", "2026-01-01", None, None, f"retra://event/{i}",
+                             "event", "q", retra.now)
+    db.record_commitment("mine", "Pietro", "Ship the contract test", None, None, None, "retra://event/p", "event",
+                         "q", retra.now)
+    batch = [cm.Unit("retra://x", "event", retra.now, "call", "Pietro: where's the contract test?")]
+    shown = cm.ledger_for(batch, cm._visible_open(db))
+    assert len(shown) == cm.MAX_OPEN_IN_PROMPT and shown[0]["who"] == "Pietro"
+
+
+def test_a_stop_kills_the_running_model(retra, tmp_path, monkeypatch):
+    fake = tmp_path / "claude"
+    fake.write_text("#!/bin/sh\nsleep 30\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(cm, "claude_bin", lambda: str(fake))
+    monkeypatch.setattr(cm, "WORK_DIR", tmp_path / "work")
+    started = time.monotonic()
+    with pytest.raises(cm.Stopped):
+        cm.run_claude("hi", should_stop=lambda: time.monotonic() - started > 0.5)
+    assert time.monotonic() - started < 5
