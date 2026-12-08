@@ -7,6 +7,11 @@
 //   retra-calendar events <start> <end>   events overlapping [start, end) (Unix
 //                                         seconds) as a JSON array
 //   retra-calendar calendars              every event calendar and its account
+//   retra-calendar add                    add an event from JSON on stdin
+//                                         ({calendar, title, start, end, alarm_minutes,
+//                                         notes}); prints {"id": ...}
+//   retra-calendar move                   move one ({id, start, end} on stdin)
+//   retra-calendar remove <id>            delete one
 import EventKit
 import Foundation
 
@@ -86,6 +91,41 @@ func events(_ start: Double, _ end: Double) -> [[String: Any]] {
     }
 }
 
+func fail(_ message: String, _ code: Int32 = 1) -> Never {
+    FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
+    exit(code)
+}
+
+func stdinJSON() -> [String: Any] {
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { fail("bad JSON on stdin", 64) }
+    return obj
+}
+
+func addEvent(_ req: [String: Any]) -> [String: Any] {
+    guard let name = req["calendar"] as? String,
+          let cal = store.calendars(for: .event).first(where: { $0.title == name }) else {
+        fail("no calendar named \(req["calendar"] ?? "")", 3)
+    }
+    guard cal.allowsContentModifications else { fail("calendar \(name) is read-only", 3) }
+    let ev = EKEvent(eventStore: store)
+    ev.calendar = cal
+    ev.title = req["title"] as? String ?? "Todo"
+    ev.startDate = Date(timeIntervalSince1970: req["start"] as? Double ?? 0)
+    ev.endDate = Date(timeIntervalSince1970: req["end"] as? Double ?? 0)
+    ev.notes = req["notes"] as? String
+    if let mins = req["alarm_minutes"] as? Double, mins >= 0 {
+        ev.addAlarm(EKAlarm(relativeOffset: -mins * 60))
+    }
+    do { try store.save(ev, span: .thisEvent, commit: true) } catch { fail("couldn't save: \(error.localizedDescription)") }
+    return ["id": ev.calendarItemIdentifier]
+}
+
+func found(_ id: String) -> EKEvent {
+    guard let ev = store.calendarItem(withIdentifier: id) as? EKEvent else { fail("no event \(id)", 4) }
+    return ev
+}
+
 func emit(_ value: Any) {
     let data = try! JSONSerialization.data(withJSONObject: value)
     FileHandle.standardOutput.write(data)
@@ -102,7 +142,24 @@ case "calendars":
 case "events" where args.count == 4:
     guard state() == "granted" else { FileHandle.standardError.write("no calendar access\n".data(using: .utf8)!); exit(2) }
     emit(events(Double(args[2]) ?? 0, Double(args[3]) ?? 0))
+case "add", "move", "remove":
+    guard state() == "granted" else { fail("no calendar access", 2) }
+    switch args[1] {
+    case "add": emit(addEvent(stdinJSON()))
+    case "move":
+        let req = stdinJSON()
+        let ev = found(req["id"] as? String ?? "")
+        ev.startDate = Date(timeIntervalSince1970: req["start"] as? Double ?? 0)
+        ev.endDate = Date(timeIntervalSince1970: req["end"] as? Double ?? 0)
+        do { try store.save(ev, span: .thisEvent, commit: true) } catch { fail("couldn't save: \(error.localizedDescription)") }
+        emit(["id": ev.calendarItemIdentifier])
+    default:
+        guard args.count == 3 else { fail("usage: retra-calendar remove <id>", 64) }
+        do { try store.remove(found(args[2]), span: .thisEvent, commit: true) } catch {
+            fail("couldn't remove: \(error.localizedDescription)")
+        }
+        emit(["removed": args[2]])
+    }
 default:
-    FileHandle.standardError.write("usage: retra-calendar access | status | calendars | events <start> <end>\n".data(using: .utf8)!)
-    exit(64)
+    fail("usage: retra-calendar access | status | calendars | events <start> <end> | add | move | remove <id>", 64)
 }

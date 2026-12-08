@@ -54,3 +54,12 @@ commitments = true                      # every 3h, find promises in transcripts
 # [[sources.transcripts]]
 # kind = "folder"
 # path = "~/Library/Mobile Documents/com~apple~CloudDocs/Transcripts"
+
+[todos]
+# Timed todos become events (with an alert) in this calendar, by its title in macOS Calendar
+# (a Google account's calendar is usually its address). Put it in config/settings.local.toml,
+# which git ignores, rather than here. Empty: no events; the menubar reminds you instead.
+calendar = ""
+reminder_minutes = 10            # alert this long before
+default_minutes = 30             # event length when you don't say "for 1h"
+suggestions = true               # suggest todos from promises, meetings and unfinished work

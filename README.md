@@ -316,6 +316,14 @@ When you click "AI Summary" or run `python main.py journal`, the summarizer:
 - Sends it to Claude API (or local Ollama) with a coaching-style prompt
 - Returns a 200-350 word reflection with highlights and actionable suggestions
 
+### Todos
+
+The menubar's **Add todo…** (⌘N with the menu open) takes one line: `Read multi-hop paper @2pm`, `Call Pietro tomorrow 10:30 for 15m`, `Review RFC friday`, `Stretch in 20m`. Today's todos sit at the top of the menu (click one to tick it off, again to undo); unfinished ones carry over to the next day, and **Move or drop** reschedules them.
+
+A todo with a time also becomes an event in the calendar named in `[todos] calendar` (set it in `config/settings.local.toml`, which git ignores), with an alert 10 minutes before, so Calendar reminds you on every device. Writing goes through the same on-device helper that reads your calendars, so a Google account already in macOS Calendar needs no extra sign-in. Without a calendar the menubar reminds you itself.
+
+**Suggestions** come from promises you made that are due soon (the commitments ledger), prep for today's meetings with other people, coding sessions that stopped with work left, and, when `claude` is logged in, a few more picked by headless Claude Code from the same context as the session brief. One you add or dismiss doesn't come back.
+
 ### LLM Wiki
 
 Retra's daily notes are standalone — Day 2 doesn't know about Day 1. The wiki layer fixes this by compiling daily exports into persistent, cross-referenced knowledge pages:

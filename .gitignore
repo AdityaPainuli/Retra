@@ -7,3 +7,4 @@ node_modules/
 vision.md
 linear-staging/
 .DS_Store
+config/settings.local.toml

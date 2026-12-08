@@ -251,13 +251,14 @@ class Stopped(Exception):
     pass
 
 
-def run_claude(text: str, should_stop: Callable[[], bool] = lambda: False, model: str = "sonnet") -> dict:
+def run_claude(text: str, should_stop: Callable[[], bool] = lambda: False, model: str = "sonnet",
+               schema: Optional[dict] = None) -> dict:
     """One headless Claude Code call with structured output, no tools, no
     saved session, and no session-start brief. Killed if `should_stop`
     turns true (the daemon is stopping) or it runs past RUN_TIMEOUT."""
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [claude_bin(), "-p", "--output-format", "json", "--model", model, "--tools", "",
-           "--no-session-persistence", "--json-schema", json.dumps(SCHEMA)]
+           "--no-session-persistence", "--json-schema", json.dumps(schema or SCHEMA)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             cwd=WORK_DIR, env={**os.environ, "RETRA_NO_BRIEF": "1"}, start_new_session=True)
     deadline, pending = time.monotonic() + RUN_TIMEOUT, text
