@@ -874,6 +874,27 @@ class Database:
                 "UPDATE screenshots SET ocr_text = ? WHERE id = ?", (text, screenshot_id)
             )
 
+    def drop_repeated_screenshot(self, screenshot_id: int, text: str) -> Optional[list[str]]:
+        """If the last screenshot of the same window read the same text,
+        delete this one and return its image paths to remove. Safe to call
+        from a worker thread."""
+        norm = " ".join(text.split())
+        if not norm:
+            return None
+        with self._conn() as conn:
+            row = conn.execute("SELECT app_name, window_title, filepath, thumbnail_path FROM screenshots WHERE id = ?",
+                               (screenshot_id,)).fetchone()
+            if row is None:
+                return None
+            prev = conn.execute(
+                "SELECT ocr_text FROM screenshots WHERE app_name = ? AND window_title = ? AND id < ? "
+                "AND ocr_text IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (row["app_name"], row["window_title"], screenshot_id)).fetchone()
+            if prev is None or " ".join((prev[0] or "").split()) != norm:
+                return None
+            conn.execute("DELETE FROM screenshots WHERE id = ?", (screenshot_id,))
+        return [p for p in (row["filepath"], row["thumbnail_path"]) if p]
+
     def get_images_to_purge(self, cutoff: datetime) -> list[tuple[int, str]]:
         """(id, filepath) of images older than cutoff whose text is already
         saved. Images still waiting for OCR are kept so no text is lost."""

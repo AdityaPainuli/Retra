@@ -15,9 +15,9 @@ Ever wonder where your day went? Retra runs silently in the background and gives
 - **Smart Categorization** — Auto-categorizes into Deep Work, Communication, Browsing, Entertainment, Writing, Learning
 - **Project Auto-Detection** — Parses project/repo names from VS Code, Cursor, terminal, and GitHub window titles
 - **Browser Context** — Captures actual URLs and domains when browsing, not just "Brave Browser"
-- **Screen Text** — Every 3 minutes, screenshots the active window only, reads its text on-device (Apple Vision), masks secrets, and keeps the text searchable. The image itself is deleted after 2 days
+- **Screen Text** — Every 3 minutes (Slack, mail apps and web inboxes: when you open a channel or thread, then every 45 seconds while it's open), screenshots the active window only, reads its text on-device (Apple Vision), masks secrets, and keeps the text searchable. The image itself is deleted after 2 days
 - **Claude Code Sessions** — Reads your Claude Code session logs: per session, the project, branch, what you asked, where each turn ended, files edited and PRs opened, so agents can pick up where you left off
-- **Screenshot Dedup** — Skips capture when the screen hasn't changed
+- **Screenshot Dedup** — Skips capture when the screen hasn't changed, and drops a shot whose text matches the window's last one
 - **Idle Detection** — Pauses tracking when you step away
 - **AI Reflections** — Daily summaries via Claude API or local Ollama with rich context (URLs, projects, patterns)
 - **Obsidian Integration** — Auto-generates daily notes with timeline, stats, and reflections
@@ -284,7 +284,7 @@ Every 3 seconds, the daemon:
 2. For browsers, fetches the actual URL via AppleScript and enriches the window title with the domain
 3. Categorizes the activity (coding, browsing, entertainment, etc.)
 4. Records the event to SQLite (with dedup — skips identical consecutive events, records continuation heartbeats every 60s)
-5. Every 3 minutes, screenshots the active window only (`screencapture -l`), downscales to 1280px max width, and compresses it. Skipped for blocked apps/URLs, `screenshot_skip_apps`, and whenever a password field has focus (macOS Secure Input)
+5. Every 3 minutes, screenshots the active window only (`screencapture -l`). Conversation windows (Slack, Mail, Outlook, Teams, Discord, Gmail and other web inboxes) are shot 4 seconds after you settle on a channel or thread and every 45 seconds while it stays open, so the messages you read are kept; a shot whose text matches the window's last one is dropped. Each image is downscaled to 1280px max width and compressed. Skipped for blocked apps/URLs, `screenshot_skip_apps`, and whenever a password field has focus (macOS Secure Input)
 6. A background worker reads the screenshot's text with Apple's Vision framework (on-device), masks emails, card numbers, API keys/tokens, passwords and one-time codes, and stores it in a full-text index. Images older than `retention_days` are deleted once their text is saved
 
 Every 5 minutes, another background worker re-reads any Claude Code session log (`~/.claude/projects/*/*.jsonl`) that changed. It keeps each session's folder (worktrees map back to their repo), project, branch, title, your prompts, the turn recaps, files edited, and PRs opened with `gh pr create`. Secrets are masked before anything is stored.

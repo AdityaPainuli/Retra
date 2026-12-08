@@ -33,6 +33,7 @@ from capture.claude_sessions import sync_sessions
 from capture.calendar import sync_calendar
 from capture.git_commits import sync_commits
 from capture.transcripts import sync_transcripts
+from capture.conversations import ConversationShots, is_conversation
 from export.commitments import scan as scan_commitments
 from capture.idle_detector import is_user_idle
 from storage.database import Database
@@ -80,6 +81,8 @@ class CaptureDaemon:
         # Screenshot dedup: skip if screen likely unchanged
         self._last_screenshot_app: Optional[str] = None
         self._last_screenshot_title: Optional[str] = None
+        # Slack, mail and web inboxes are shot more often (capture/conversations.py)
+        self._conversation_shots = ConversationShots()
         # Whether the current window may be screenshotted (set each cycle)
         self._window_blocked = False
 
@@ -505,9 +508,10 @@ class CaptureDaemon:
             return "no window id"
         return None
 
-    def _capture_screenshot(self, window: ActiveWindow):
+    def _capture_screenshot(self, window: ActiveWindow, refresh: bool = False):
         """Capture and store a screenshot of the active window. Skips if the
-        window is private or the screen is likely unchanged."""
+        window is private or (unless `refresh`, for a conversation that may
+        have new messages) the screen is likely unchanged."""
         app = window.app_name
         title = window.window_title
 
@@ -522,7 +526,8 @@ class CaptureDaemon:
         # Dedup: skip if same app + window title as last screenshot
         # (screen is very likely identical)
         if (
-            self._last_screenshot_app == app
+            not refresh
+            and self._last_screenshot_app == app
             and self._last_screenshot_title == title
             and app  # don't skip if we have no window info
         ):
@@ -576,9 +581,16 @@ class CaptureDaemon:
                 if window:
                     self._capture_url(window)
 
-                # Capture screenshot if interval elapsed
-                if self._should_capture_screenshot() and window:
-                    self._capture_screenshot(window)
+                # Screenshot: conversations on their own schedule, the rest on the interval
+                if window and is_conversation(window.app_name, window.window_title, window.url):
+                    key, now = (window.app_name, window.window_title), time.time()
+                    if self._conversation_shots.due(key, now):
+                        self._capture_screenshot(window, refresh=True)
+                        self._conversation_shots.shot(key, now)
+                elif window:
+                    self._conversation_shots.away()
+                    if self._should_capture_screenshot():
+                        self._capture_screenshot(window)
 
                 # Write heartbeat every ~15s (not every 3s poll cycle)
                 now = time.time()

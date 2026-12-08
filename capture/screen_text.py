@@ -133,6 +133,11 @@ def ocr_screenshot(db, screenshot_id: int, filepath: str,
         # purged without its text; the next maintenance pass retries.
         log.warning(f"Screen text extraction returned nothing for {filepath}")
         return False
+    # Same text as the window's last shot (a conversation with nothing new): keep one.
+    if (paths := db.drop_repeated_screenshot(screenshot_id, text)) is not None:
+        for p in paths:
+            Path(p).unlink(missing_ok=True)
+        return True
     db.set_screen_text(screenshot_id, text)
     if after:
         after(filepath)
