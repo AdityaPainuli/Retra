@@ -67,8 +67,8 @@ def build_helper(force: bool = False) -> Path:
     return HELPER
 
 
-def _run(*args: str, timeout: int = 60) -> str:
-    out = subprocess.run([str(build_helper()), *args], capture_output=True, text=True, timeout=timeout)
+def _run(*args: str, timeout: int = 60, stdin: Optional[str] = None) -> str:
+    out = subprocess.run([str(build_helper()), *args], capture_output=True, text=True, timeout=timeout, input=stdin)
     if out.returncode != 0:
         raise CalendarError(out.stderr.strip() or f"retra-calendar exited {out.returncode}")
     return out.stdout.strip()
@@ -131,6 +131,24 @@ def read_events(start: datetime, end: datetime) -> list[dict]:
     raw = json.loads(_run("events", str(start.timestamp()), str(end.timestamp())) or "[]")
     synced_at = datetime.now().isoformat(timespec="seconds")
     return [event_row(ev, synced_at) for ev in raw]
+
+
+# ── Writing (todos with a time become events) ────────────────────
+
+def add_event(calendar: str, title: str, start: datetime, end: datetime, alarm_minutes: Optional[int] = None,
+              notes: Optional[str] = None) -> str:
+    """Add an event to the calendar with that title; returns its id."""
+    req = {"calendar": calendar, "title": title, "start": start.timestamp(), "end": end.timestamp(),
+           "alarm_minutes": float(alarm_minutes) if alarm_minutes is not None else -1.0, "notes": notes}
+    return json.loads(_run("add", stdin=json.dumps(req)))["id"]
+
+
+def move_event(item_id: str, start: datetime, end: datetime):
+    _run("move", stdin=json.dumps({"id": item_id, "start": start.timestamp(), "end": end.timestamp()}))
+
+
+def remove_event(item_id: str):
+    _run("remove", item_id)
 
 
 _warned = False

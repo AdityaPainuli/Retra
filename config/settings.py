@@ -280,6 +280,17 @@ class SourcesConfig:
 
 
 @dataclass
+class TodosConfig:
+    # Calendar (its title in macOS Calendar, e.g. a Google account's
+    # address) that timed todos become events in. Empty: no events, and the
+    # menubar reminds you instead. Set it in config/settings.local.toml.
+    calendar: str = ""
+    reminder_minutes: int = 10
+    default_minutes: int = 30
+    suggestions: bool = True
+
+
+@dataclass
 class Settings:
     capture: CaptureConfig = field(default_factory=CaptureConfig)
     privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
@@ -288,6 +299,19 @@ class Settings:
     obsidian: ObsidianConfig = field(default_factory=ObsidianConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     sources: SourcesConfig = field(default_factory=SourcesConfig)
+    todos: TodosConfig = field(default_factory=TodosConfig)
+
+
+def _apply(settings: "Settings", raw: dict):
+    for section, values in raw.items():
+        target = getattr(settings, section, None)
+        if target is None or not isinstance(values, dict):
+            continue
+        for k, v in values.items():
+            if hasattr(target, k):
+                setattr(target, k, v)
+    if not settings.ai.claude_api_key:
+        settings.ai.claude_api_key = os.environ.get("ANTHROPIC_API_KEY")
 
 
 def load_settings(config_path: Optional[str] = None) -> Settings:
@@ -302,44 +326,13 @@ def load_settings(config_path: Optional[str] = None) -> Settings:
 
     settings = Settings()
 
-    if "capture" in raw:
-        for k, v in raw["capture"].items():
-            if hasattr(settings.capture, k):
-                setattr(settings.capture, k, v)
-
-    if "privacy" in raw:
-        for k, v in raw["privacy"].items():
-            if hasattr(settings.privacy, k):
-                setattr(settings.privacy, k, v)
-
-    if "categories" in raw:
-        for k, v in raw["categories"].items():
-            if hasattr(settings.categories, k):
-                setattr(settings.categories, k, v)
-
-    if "ai" in raw:
-        for k, v in raw["ai"].items():
-            if hasattr(settings.ai, k):
-                setattr(settings.ai, k, v)
-        # Also check env var for API key
-        if not settings.ai.claude_api_key:
-            settings.ai.claude_api_key = os.environ.get("ANTHROPIC_API_KEY")
-
-    if "obsidian" in raw:
-        for k, v in raw["obsidian"].items():
-            if hasattr(settings.obsidian, k):
-                setattr(settings.obsidian, k, v)
-
-    if "dashboard" in raw:
-        for k, v in raw["dashboard"].items():
-            if hasattr(settings.dashboard, k):
-                setattr(settings.dashboard, k, v)
-
-    if "sources" in raw:
-        for k, v in raw["sources"].items():
-            if hasattr(settings.sources, k):
-                setattr(settings.sources, k, v)
-
+    _apply(settings, raw)
+    # Personal values (emails, calendar names) that shouldn't go in the
+    # tracked settings.toml: config/settings.local.toml, gitignored.
+    local = path.with_name("settings.local.toml")
+    if config_path is None and local.exists():
+        with open(local, "rb") as f:
+            _apply(settings, tomllib.load(f))
     return settings
 
 

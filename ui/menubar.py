@@ -4,8 +4,10 @@ A lightweight macOS menubar icon for quick access to Retra features.
 Uses the `rumps` library. Shows live recording health status.
 """
 
+import threading
+import time
 import webbrowser
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 try:
     import rumps
@@ -18,6 +20,10 @@ from storage.database import Database
 from export.obsidian import export_to_obsidian
 from capture.health import get_health
 from config.settings import get_settings, DB_PATH
+from todos import core as todos, suggest
+
+SUGGEST_EVERY = 3 * 3600
+TODO_HINT = "e.g.  Read multi-hop paper @2pm  ·  Call Pietro tomorrow 10:30 for 15m  ·  Review RFC friday"
 
 
 class RetraMenubar(rumps.App):
@@ -39,8 +45,87 @@ class RetraMenubar(rumps.App):
         self._pipeline_status.set_callback(None)
         self._notified_pipeline_problems: tuple = ()
 
-        # Build menu
-        self.menu = [
+        self._calendar = todos.default_calendar()
+        self._open_todos = 0
+        self._suggesting = threading.Lock()
+        self._last_suggest = 0.0
+        self._menu_sig = None
+        self.build_menu()
+
+        # Timer: update title + health every 10 seconds
+        self.timer = rumps.Timer(self.update_title, 10)
+        self.timer.start()
+        self._maybe_suggest()
+
+    # ── Menu ──────────────────────────────────────────────────────
+
+    def _todo_items(self) -> list:
+        now = datetime.now()
+        today = todos.today(self.db, now)
+        self._open_todos = sum(t["status"] == "open" for t in today)
+        done = len(today) - self._open_todos
+        items: list = [rumps.MenuItem("Add todo…", callback=self.add_todo, key="n")]
+        head = rumps.MenuItem(f"Today · {done} of {len(today)} done" if today else "Today · nothing yet")
+        items.append(head)
+        used: set[str] = set()
+
+        def unique(title: str) -> str:
+            while title in used:
+                title += "\u200b"  # rumps keys menu items by title
+            used.add(title)
+            return title
+
+        for t in today:
+            when = t["due_at"][11:16] + "  " if t["due_at"] else ""
+            late = "↻ " if t["status"] == "open" and t["day"] < now.date().isoformat() else ""
+            item = rumps.MenuItem(unique(f"{late}{when}{t['text']}"), callback=self._toggle(t["id"]))
+            item.state = 1 if t["status"] == "done" else 0
+            items.append(item)
+
+        manage = rumps.MenuItem("Move or drop")
+        for t in today:
+            if t["status"] != "open":
+                continue
+            sub_item = rumps.MenuItem(unique(t["text"][:60]))
+            sub_item.add(rumps.MenuItem("Tomorrow", callback=self._move(t["id"], 1)))
+            sub_item.add(rumps.MenuItem("Next week", callback=self._move(t["id"], 7)))
+            sub_item.add(rumps.MenuItem("Drop", callback=self._drop(t["id"])))
+            manage.add(sub_item)
+        upcoming = self.db.upcoming_todos(now.date())
+        later = rumps.MenuItem(f"Upcoming ({len(upcoming)})")
+        for t in upcoming:
+            day = datetime.fromisoformat(t["day"]).strftime("%a")
+            when = f"{day} {t['due_at'][11:16]}" if t["due_at"] else day
+            later.add(rumps.MenuItem(unique(f"{when}  {t['text']}"), callback=None))
+        sugg = self.db.get_suggestions("new")
+        ideas = rumps.MenuItem(f"Suggestions ({len(sugg)})")
+        for s in sugg:
+            idea = rumps.MenuItem(unique(s["text"][:70]))
+            if s.get("reason"):
+                idea.add(rumps.MenuItem(unique(s["reason"][:90]), callback=None))
+                idea.add(None)
+            idea.add(rumps.MenuItem("Add to today", callback=self._accept(s["ref"])))
+            idea.add(rumps.MenuItem("Not now", callback=self._dismiss(s["ref"])))
+            ideas.add(idea)
+        if sugg:
+            ideas.add(None)
+        ideas.add(rumps.MenuItem("Refresh suggestions", callback=self.refresh_suggestions))
+        items += [x for x in (manage if any(t["status"] == "open" for t in today) else None,
+                              later if upcoming else None) if x is not None]
+        items += [ideas, None]
+        return items
+
+    def build_menu(self, force: bool = False):
+        """Rebuild the menu when the todos, suggestions or day changed."""
+        now = datetime.now()
+        sig = (now.date(), tuple(tuple(t.values()) for t in todos.today(self.db, now)),
+               tuple(tuple(t.values()) for t in self.db.upcoming_todos(now.date())),
+               tuple(s["ref"] for s in self.db.get_suggestions("new")))
+        if sig == self._menu_sig and not force:
+            return
+        self._menu_sig = sig
+        self.menu.clear()
+        self.menu.update(self._todo_items() + [
             self._recording_status,
             self._pipeline_status,
             None,
@@ -52,14 +137,96 @@ class RetraMenubar(rumps.App):
             rumps.MenuItem("Compile Wiki", callback=self.compile_wiki),
             None,
             rumps.MenuItem("Quit Retra", callback=self.quit_app),
-        ]
+        ])
 
-        # Timer: update title + health every 10 seconds
-        self.timer = rumps.Timer(self.update_title, 10)
-        self.timer.start()
+    # ── Todos ─────────────────────────────────────────────────────
+
+    def add_todo(self, _):
+        window = rumps.Window(message=TODO_HINT, title="Add todo", default_text="", ok="Add", cancel="Cancel",
+                              dimensions=(420, 24))
+        reply = window.run()
+        line = (reply.text or "").strip()
+        if not reply.clicked or not line:
+            return
+        t = todos.add(self.db, line, calendar=self._calendar)
+        when = ""
+        if t["due_at"]:
+            due = datetime.fromisoformat(t["due_at"])
+            day = "today" if due.date() == date.today() else due.strftime("%a %d %b")
+            when = f"{day} {due:%H:%M}"
+            when += (", in your calendar" if t["calendar_item"] else
+                     f", calendar failed: {t['calendar_error']}" if t["calendar_error"] else "")
+        elif t["day"] != date.today().isoformat():
+            when = datetime.fromisoformat(t["day"]).strftime("%a %d %b")
+        rumps.notification("Todo added", t["text"], when or "today")
+        self.build_menu(force=True)
+
+    def _toggle(self, todo_id):
+        def cb(item):
+            todos.set_done(self.db, todo_id, done=not item.state)
+            self.build_menu(force=True)
+        return cb
+
+    def _move(self, todo_id, days):
+        def cb(_):
+            todos.move_to(self.db, todo_id, date.today() + timedelta(days=days), calendar=self._calendar)
+            self.build_menu(force=True)
+        return cb
+
+    def _drop(self, todo_id):
+        def cb(_):
+            todos.drop(self.db, todo_id, calendar=self._calendar)
+            self.build_menu(force=True)
+        return cb
+
+    def _accept(self, ref):
+        def cb(_):
+            if t := suggest.accept(self.db, ref, calendar=self._calendar):
+                rumps.notification("Todo added", t["text"], "from suggestions")
+            self.build_menu(force=True)
+        return cb
+
+    def _dismiss(self, ref):
+        def cb(_):
+            suggest.dismiss(self.db, ref)
+            self.build_menu(force=True)
+        return cb
+
+    def refresh_suggestions(self, _):
+        self._maybe_suggest(force=True)
+
+    def _maybe_suggest(self, force: bool = False):
+        """Work out suggestions in the background (Claude can take a minute);
+        the menu picks them up on its next tick."""
+        if not self.settings.todos.suggestions:
+            return
+        if not force and time.time() - self._last_suggest < SUGGEST_EVERY:
+            return
+        if not self._suggesting.acquire(blocking=False):
+            return
+        self._last_suggest = time.time()
+
+        def work():
+            try:
+                suggest.refresh(Database(DB_PATH))
+            except Exception as e:
+                print(f"[Retra] Todo suggestions failed: {e}")
+            finally:
+                self._suggesting.release()
+        threading.Thread(target=work, daemon=True, name="retra-suggest").start()
+
+    def _remind(self):
+        for t in todos.due_reminders(self.db):
+            rumps.notification("Todo coming up", t["text"], f"at {t['due_at'][11:16]}")
 
     def update_title(self, _):
         """Update menubar title with focus time and recording indicator."""
+        try:
+            self._remind()
+            self.build_menu()
+            self._maybe_suggest()
+        except Exception as e:
+            print(f"[Retra] Todo menu update failed: {e}")
         health = get_health()
 
         # Update recording status in menu
@@ -102,7 +269,7 @@ class RetraMenubar(rumps.App):
         try:
             summary = self.db.compute_daily_summary(date.today())
             h, m = divmod(summary.focus_minutes, 60)
-            self.title = f"{indicator} {h}h{m}m"
+            self.title = f"{indicator} {h}h{m}m" + (f" · ☐{self._open_todos}" if self._open_todos else "")
         except Exception:
             self.title = f"{indicator} --"
 

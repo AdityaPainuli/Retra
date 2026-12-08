@@ -405,6 +405,34 @@ class Database:
                 END;
             """)
 
+            # Todos (todos/): what I plan to do, by day, some at a time (then
+            # also a calendar event), plus suggestions I can add with a click.
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS todos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    day TEXT NOT NULL,                  -- YYYY-MM-DD it's planned for
+                    due_at TEXT,                        -- start, if it has a time
+                    minutes INTEGER,
+                    status TEXT NOT NULL DEFAULT 'open', -- open | done | dropped
+                    created_at TEXT NOT NULL,
+                    done_at TEXT,
+                    calendar_item TEXT,                 -- its event's EventKit id
+                    calendar_error TEXT,
+                    reminded_at TEXT,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    suggestion_ref TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_todos_day ON todos(status, day);
+                CREATE TABLE IF NOT EXISTS todo_suggestions (
+                    ref TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    reason TEXT,
+                    created_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'new'  -- new | added | dismissed
+                );
+            """)
+
             # Commitments ledger (export/commitments.py): promises between the
             # user and other people, each backed by quoted evidence. A status
             # change is a new evidence row, never a silent edit.
@@ -1070,6 +1098,89 @@ class Database:
         except sqlite3.OperationalError:
             return {}
         return {r["event_id"]: dict(r) for r in rows}
+
+    # ── Todos ─────────────────────────────────────────────────────
+
+    def add_todo(self, text: str, day: date, due_at: Optional[datetime] = None, minutes: Optional[int] = None,
+                 source: str = "manual", suggestion_ref: Optional[str] = None) -> int:
+        with self._conn() as conn:
+            return conn.execute(
+                "INSERT INTO todos (text, day, due_at, minutes, created_at, source, suggestion_ref) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (text, day.isoformat(), due_at.isoformat(timespec="minutes") if due_at else None, minutes,
+                 datetime.now().isoformat(timespec="seconds"), source, suggestion_ref)).lastrowid
+
+    def get_todo(self, todo_id: int) -> Optional[dict]:
+        try:
+            with self._conn() as conn:
+                r = conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return dict(r) if r else None
+
+    def update_todo(self, todo_id: int, **fields):
+        allowed = {"text", "day", "due_at", "minutes", "status", "done_at", "calendar_item", "calendar_error",
+                   "reminded_at"}
+        assert set(fields) <= allowed, set(fields) - allowed
+        if fields:
+            with self._conn() as conn:
+                conn.execute(f"UPDATE todos SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                             (*fields.values(), todo_id))
+
+    def todos_for_day(self, day: date) -> list[dict]:
+        """Open todos planned for `day` or earlier (carried over), and the
+        ones finished on `day`: timed ones by time, then the rest in order added."""
+        d = day.isoformat()
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM todos WHERE (status = 'open' AND day <= ?) "
+                    "OR (status != 'open' AND substr(done_at, 1, 10) = ?) "
+                    "ORDER BY due_at IS NULL, due_at, day, id", (d, d)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def upcoming_todos(self, after: date, days: int = 7) -> list[dict]:
+        try:
+            with self._conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM todos WHERE status = 'open' AND day > ? AND day <= ? ORDER BY day, due_at, id",
+                    (after.isoformat(), (after + timedelta(days=days)).isoformat())).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def save_suggestions(self, items: list[dict]):
+        """Add new suggestions ({ref, text, reason}); ones already added or
+        dismissed keep their status."""
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            for s in items:
+                conn.execute("INSERT INTO todo_suggestions (ref, text, reason, created_at) VALUES (?, ?, ?, ?) "
+                             "ON CONFLICT(ref) DO UPDATE SET text = excluded.text, reason = excluded.reason "
+                             "WHERE todo_suggestions.status = 'new'", (s["ref"], s["text"], s.get("reason"), stamp))
+
+    def get_suggestions(self, status: str = "new") -> list[dict]:
+        try:
+            with self._conn() as conn:
+                rows = conn.execute("SELECT * FROM todo_suggestions WHERE status = ? ORDER BY created_at DESC, ref",
+                                    (status,)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [dict(r) for r in rows]
+
+    def set_suggestion_status(self, ref: str, status: str):
+        with self._conn() as conn:
+            conn.execute("UPDATE todo_suggestions SET status = ? WHERE ref = ?", (status, ref))
+
+    def clear_new_suggestions(self, keep: set[str]):
+        """Forget new suggestions that aren't in `keep` (no longer apply)."""
+        with self._conn() as conn:
+            refs = [r[0] for r in conn.execute("SELECT ref FROM todo_suggestions WHERE status = 'new'")]
+            gone = [r for r in refs if r not in keep]
+            if gone:
+                conn.execute(f"DELETE FROM todo_suggestions WHERE ref IN ({', '.join('?' * len(gone))})", gone)
 
     # ── Commitments ───────────────────────────────────────────────
 

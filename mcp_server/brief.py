@@ -25,6 +25,7 @@ from mcp_server.store import (
     session_is_private, short,
 )
 from mcp_server.usage import BRIEF_TOOL, log_call
+from todos.core import is_todo_event
 
 SESSION_DAYS = 14
 COMMIT_DAYS = 7
@@ -95,7 +96,8 @@ def _projects_line(d: date, end: datetime) -> Optional[str]:
 
 def _meetings_section(today: date, now: datetime) -> list[str]:
     """Today's meetings that aren't all-day or declined, marked done, now or next."""
-    rows = get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))
+    rows = [r for r in get_db().get_calendar_events(_start_of(today), _start_of(today + timedelta(days=1)))
+            if not is_todo_event(r)]
     found = get_db().transcripts_for_events([r["event_id"] for r in rows])
     events = [{**meeting_view(r, with_notes=False), "transcript_id": visible_transcript_id(r, found.get(r["event_id"]))}
               for r in rows]
