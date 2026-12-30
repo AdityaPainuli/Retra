@@ -6,10 +6,11 @@ text from mail and chat apps, and calendar notes.
 Each scan reads the units (one transcript, one session's day, one window's
 screen text, one event's notes) that are new or changed since they were
 last read, sends them in batches to headless Claude Code (`claude -p`, on
-the user's subscription), and keeps an item only if its quote is found word
-for word in the unit it cites. The open ledger goes along with each batch,
-so a later unit can confirm one is done or name the same promise again
-instead of adding a duplicate.
+the user's subscription) or to the model [ai.tasks] names for commitments,
+and keeps an item only if its quote is found word for word in the unit it
+cites. The open ledger goes along with each batch, so a later unit can
+confirm one is done or name the same promise again instead of adding a
+duplicate.
 
 Blocked apps, folders, calendars and transcript sources are dropped with
 the MCP server's rules before anything is sent.
@@ -30,6 +31,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -37,6 +39,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from config.settings import DATA_DIR
+from export.llm import openai_chat, provider_for
 from mcp_server.store import (
     commitment_is_private, event_is_private, event_notes, is_private, redact_text, session_is_private,
     transcript_is_private,
@@ -259,15 +262,20 @@ def run_claude(text: str, should_stop: Callable[[], bool] = lambda: False, model
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [claude_bin(), "-p", "--output-format", "json", "--model", model, "--tools", "",
            "--no-session-persistence", "--json-schema", json.dumps(schema or SCHEMA)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            cwd=WORK_DIR, env={**os.environ, "RETRA_NO_BRIEF": "1"}, start_new_session=True)
-    deadline, pending = time.monotonic() + RUN_TIMEOUT, text
+    # The prompt goes in as a file, not a pipe: communicate() called again
+    # after a timeout neither finishes writing a pipe nor closes it, so a
+    # claude that was slow to start waited for the end of its input forever.
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as stdin:
+        stdin.write(text)
+        stdin.seek(0)
+        proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                cwd=WORK_DIR, env={**os.environ, "RETRA_NO_BRIEF": "1"}, start_new_session=True)
+    deadline = time.monotonic() + RUN_TIMEOUT
     while True:
         try:
-            stdout, stderr = proc.communicate(input=pending, timeout=1)
+            stdout, stderr = proc.communicate(timeout=1)
             break
         except subprocess.TimeoutExpired:
-            pending = None  # already sent
             if should_stop() or time.monotonic() > deadline:
                 # The whole group: claude's own children hold the pipes open too.
                 try:
@@ -286,6 +294,24 @@ def run_claude(text: str, should_stop: Callable[[], bool] = lambda: False, model
     if result is None:
         result = json.loads(out.get("result") or "{}")
     return result
+
+
+def run_openai(text: str, should_stop: Callable[[], bool] = lambda: False, schema: Optional[dict] = None) -> dict:
+    """One call to the OpenAI-compatible endpoint (export/llm.py), with the
+    reply held to the schema. Not interrupted once sent: a stop takes effect
+    before the next batch."""
+    if should_stop():
+        raise Stopped("stopped")
+    return json.loads(openai_chat(text, max_tokens=16000, json_schema=schema or SCHEMA,
+                                  timeout=RUN_TIMEOUT, label="Commitment scan"))
+
+
+def run_model(text: str, should_stop: Callable[[], bool] = lambda: False) -> dict:
+    """The commitments job on its configured provider: headless Claude Code
+    unless [ai.tasks] commitments (or [ai] provider) says "openai"."""
+    if provider_for("commitments") == "openai":
+        return run_openai(text, should_stop)
+    return run_claude(text, should_stop)
 
 
 # ── Validation and storage ───────────────────────────────────────
@@ -373,7 +399,7 @@ def ledger_for(batch: list[Unit], open_items: list[dict]) -> list[dict]:
 
 
 def scan(db, sources: tuple[str, ...] = tuple(UNIT_SOURCES), days: Optional[int] = None,
-         llm: Callable[[str, Callable[[], bool]], dict] = run_claude, should_stop: Callable[[], bool] = lambda: False) -> dict:
+         llm: Callable[[str, Callable[[], bool]], dict] = run_model, should_stop: Callable[[], bool] = lambda: False) -> dict:
     """Read new and changed units, update the ledger. Returns counts.
     Looks back `days` (default FIRST_SCAN_DAYS) by when things were said,
     plus anything synced since the last scan (a late or edited transcript)."""
@@ -395,7 +421,7 @@ def scan(db, sources: tuple[str, ...] = tuple(UNIT_SOURCES), days: Optional[int]
         except Exception as e:
             stats["failed"] += 1
             log.warning(f"Commitment scan of {len(batch)} unit(s) failed: {e}")
-            if "authenticate" in str(e).lower() or "login" in str(e).lower():
+            if any(s in str(e).lower() for s in ("authenticate", "login", "http 401", "http 403")):
                 break  # every later batch would fail the same way
             continue
         added, done = apply(db, batch, result)

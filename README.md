@@ -121,6 +121,20 @@ echo 'ANTHROPIC_API_KEY=sk-ant-...' > .env
 
 Or use a local model via Ollama — set `provider = "ollama"` in `config/settings.toml`.
 
+Any OpenAI-compatible endpoint (vLLM, LM Studio, a self-hosted Qwen) works too, for everything or per job:
+
+```toml
+[ai]
+openai_base_url = "http://localhost:8000/v1"
+openai_model = "qwen-assistant"
+openai_api_key_env = "MY_MODEL_KEY"     # the key itself goes in .env
+
+[ai.tasks]                              # jobs not listed use `provider`
+summary = "openai"
+commitments = "openai"                  # default: headless Claude Code
+wiki = "claude"
+```
+
 ### Common Commands
 
 ```bash
@@ -207,7 +221,7 @@ writing = ["Obsidian", "Notion", "Bear", "Notes", "Craft"]
 learning = ["Anki", "Kindle", "Books"]
 
 [ai]
-provider = "claude"                     # "claude" or "ollama"
+provider = "claude"                     # "claude", "ollama" or "openai"
 claude_model = "claude-sonnet-5-5"
 ollama_model = "llama3.1:8b"
 
@@ -337,7 +351,6 @@ Obsidian Vault/
     ├── CLAUDE.md           ← Schema that tells the LLM how to maintain the wiki
     ├── index.md            ← Master index of all pages
     ├── projects/           ← One page per project/workstream
-    ├── patterns/           ← Focus trends, distraction patterns, schedule analysis
     ├── learning/           ← Topics being learned over time
     ├── people/             ← Collaboration context
     ├── rollups/            ← Weekly and monthly summaries
@@ -348,7 +361,7 @@ Obsidian Vault/
 
 1. `python main.py journal` exports the daily note, then auto-triggers wiki compilation
 2. The wiki compiler builds its input from the database, not the note: the day's coding sessions, window spans, pages visited, screen text and stats, each tagged with a reference the wiki can cite (`retra://session/<id>`, `retra://span/<date>T<HH:MM>-<HH:MM>?app=<app>`, `retra://url/<id>`, `retra://screen/<id>`, `retra://day/<date>`). Blocked apps, URL patterns and folders never enter the prompt. It plans one job per page the records name (by slug or `aliases:`; a coding session goes to the one page naming its repo or folder) plus one job that may only create pages for unclaimed projects, and makes one Claude call per job with only that page and its records; other pages are listed by name and can't be rewritten. `data/wiki_manifest.json` keeps each page's hash and the fingerprint of the records it was built from, so an unchanged day makes no call and an unchanged page is skipped (`compile --force` redoes them). `data/wiki_run.json` holds the job queue of a run in progress: a killed or failed compile resumes with the jobs not done yet. Prompt size per job is printed, and per day kept in the manifest
-3. Claude updates project pages, pattern tracking, learning logs, and people pages, tagging each new fact with a confidence label (`#confirmed`, `#source-backed`, `#watchlist`, `#saved-context`, or `#contested`, which keeps both sides under `## Contested`)
+3. The model updates project pages, learning logs, and people pages, one call per page. It returns edits (the day's new entry, the short sections that changed), not the whole page, so a long page costs no more output than a short one. It tags each new fact with a confidence label (`#confirmed`, `#source-backed`, `#watchlist`, `#saved-context`, or `#contested`, which keeps both sides under `## Contested`)
 4. On Sundays, a weekly rollup is auto-generated
 5. `python main.py install` schedules the full pipeline (journal + compile) daily at 23:00
 
@@ -449,7 +462,7 @@ Two commands measure whether the wiki is right and whether Retra helps an agent.
 - **Claude Code sessions** — Only your prompts, turn recaps, each turn's final reply, file paths and PR links are kept (not tool output or file contents), with secrets masked. Turn it off with `sources.claude_code = false`
 - **Git commits** — The time, author, subject and message of commits in the repos your sessions ran in and in your usual dev folders, read locally with `git log` (no code, no diffs), with secrets masked. Turn it off with `sources.git_commits = false`
 - **Meeting transcripts** — Only from places you list under `[[sources.transcripts]]`: Google Drive accounts you connect with `python main.py drive-connect` (read-only scope; Meet transcripts and Gemini notes, or your own `query`), and local folders (iCloud, Dropbox, OneDrive, Drive for Desktop, a Zoom export folder; `.txt`, `.md`, `.vtt`, `.srt`, `.docx`). Text is stored with secrets masked and matched to its calendar meeting. Refresh tokens are kept in `data/google_tokens.json` (readable only by you); the OAuth client comes from `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` in `.env`
-- **Commitments** — Every 3 hours (`commitments = true` under `[sources]`), new transcripts, Claude Code sessions, screen text from mail and chat apps, and calendar notes are sent to headless Claude Code (`claude -p`, on your own subscription; no tools, no saved session) to find promises. Blocked apps, folders, calendars and transcript sources are dropped before anything is sent. An item is kept only if its quote appears word for word in its source. `python main.py commitments` lists them; `commitment-close <id> done|dropped` closes one by hand
+- **Commitments** — Every 3 hours (`commitments = true` under `[sources]`), new transcripts, Claude Code sessions, screen text from mail and chat apps, and calendar notes are sent to headless Claude Code (`claude -p`, on your own subscription; no tools, no saved session), or to the model named under `[ai.tasks] commitments`, to find promises. Blocked apps, folders, calendars and transcript sources are dropped before anything is sent. An item is kept only if its quote appears word for word in its source. `python main.py commitments` lists them; `commitment-close <id> done|dropped` closes one by hand
 - **Calendar** — Events from macOS Calendar (every account synced into Calendar.app) for two weeks either side of today: title, time, attendees and their replies, meeting link, and notes (shortened, secrets masked). Read on-device with EventKit after you allow it (`python main.py calendar-access`). Turn it off with `sources.calendar = false`
 - **Data retention** — Screenshot images auto-delete after 2 days; activity events, screen text and coding sessions are kept forever unless you set `event_retention_days`
 - **Open source** — Audit every line of code

@@ -226,11 +226,19 @@ class CategoryConfig:
 
 @dataclass
 class AIConfig:
-    provider: str = "claude"  # "claude" or "ollama"
+    provider: str = "claude"  # "claude", "ollama" or "openai" (see export/llm.py)
     claude_model: str = "claude-sonnet-5-5"
     claude_api_key: Optional[str] = None
     ollama_model: str = "llama3.1:8b"
     ollama_url: str = "http://localhost:11434"
+    # Any OpenAI-compatible endpoint (vLLM, LM Studio, a self-hosted Qwen).
+    # The key is read from the env var named here, never from this file.
+    openai_base_url: str = ""
+    openai_model: str = ""
+    openai_api_key_env: str = "OPENAI_API_KEY"
+    # A provider per job, where it differs from `provider`:
+    # summary, commitments, wiki.
+    tasks: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -271,7 +279,8 @@ class SourcesConfig:
     transcripts: list = field(default_factory=list)
     # Commitments ledger (export/commitments.py): every few hours, new
     # transcripts, sessions, mail/chat screen text and event notes are read
-    # by headless Claude Code (`claude -p`, on your subscription).
+    # by headless Claude Code (`claude -p`, on your subscription), or by
+    # the model named under [ai.tasks] commitments.
     commitments: bool = True
 
     @property

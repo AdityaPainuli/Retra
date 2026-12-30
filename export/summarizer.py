@@ -18,7 +18,7 @@ except ImportError:
 
 from storage.models import DailySummary, Session
 from config.settings import get_settings, DB_PATH
-from export import pipeline_status
+from export import llm, pipeline_status
 from export.claude_retry import call_with_retries
 
 
@@ -347,16 +347,30 @@ def summarize_with_ollama(summary: DailySummary) -> Optional[str]:
     return None
 
 
+def summarize_with_openai(summary: DailySummary) -> Optional[str]:
+    """Generate reflection on an OpenAI-compatible endpoint (see export/llm.py)."""
+    prompt = REFLECTION_PROMPT.format(activity_data=_build_activity_summary(summary))
+    try:
+        # Room for a thinking model's reasoning plus the 200-350 word reflection.
+        return llm.openai_chat(prompt, max_tokens=8000, timeout=180, label="Reflection")
+    except Exception as e:
+        print(f"[Retra] Model error: {e}")
+        pipeline_status.note_error(f"Model: {e}")
+    return None
+
+
 def generate_summary(summary: DailySummary) -> Optional[str]:
     """Generate an AI reflection using the configured provider."""
-    settings = get_settings()
+    provider = llm.provider_for("summary")
 
-    if settings.ai.provider == "claude":
+    if provider == "claude":
         return summarize_with_claude(summary)
-    elif settings.ai.provider == "ollama":
+    elif provider == "ollama":
         return summarize_with_ollama(summary)
+    elif provider == "openai":
+        return summarize_with_openai(summary)
     else:
-        print(f"[Retra] Unknown AI provider: {settings.ai.provider}")
+        print(f"[Retra] Unknown AI provider: {provider}")
         return None
 
 

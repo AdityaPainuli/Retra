@@ -555,6 +555,8 @@ false and would change the reader's picture if it were, not trivia.
 
 - subject: a lowercase key for what it is about: a project slug, a person,
   or "<project>/<topic>" (e.g. "retra/launch-date").
+- statement: one idea in a sentence or two, at most {MAX_STATEMENT_CHARS}
+  characters. Split anything longer into separate claims.
 - evidence: retra:// references copied exactly from the input. Never invent
   one. Don't give versions or confidence; they come from the records.
 - After each page you output, give its decisions:
@@ -570,7 +572,7 @@ false and would change the reader's picture if it were, not trivia.
 - Retract only what was never true.
 - Set "confidence": "contested" only when records disagree and it isn't
   settled; cite both sides and keep both, with dates, under "## Contested".
-- Every page keeps at least one claim."""
+- Every page keeps at least one claim.""".replace("{MAX_STATEMENT_CHARS}", str(MAX_STATEMENT_CHARS))
 
 
 def prompt_section(conn: sqlite3.Connection, pages: Iterable[str], issues: dict[str, list[Issue]]) -> str:

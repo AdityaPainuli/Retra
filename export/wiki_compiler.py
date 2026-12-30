@@ -1,8 +1,10 @@
 """
 Retra Wiki Compiler
 Compiles each day's activity records (see export/compile_input.py) into the
-retra-wiki/ pages, one LLM call per touched page.
-Uses Claude API to do the actual compilation.
+retra-wiki/ pages, one LLM call per touched page. The model returns edits to
+a page (its new dated entry, the short sections that changed), never the
+whole page, so a reply stays small however long the page has grown.
+Uses the Claude API unless [ai.tasks] wiki names another provider.
 """
 
 import hashlib
@@ -36,6 +38,8 @@ RUN_PATH = DATA_DIR / "wiki_run.json"
 NEW_PAGES_JOB = "(new pages)"
 NO_NEW_PAGES = "NO_NEW_PAGES"
 _FILE_BLOCK_RE = re.compile(r"===FILE:\s*(.+?)===\s*\n(.*?)===END_FILE===", re.DOTALL)
+_EDIT_BLOCK_RE = re.compile(r"===EDIT:\s*(.+?)===[ \t]*\n(.*?)===END_EDIT===", re.DOTALL)
+from export import llm
 from export.claude_retry import RETRYABLE_STREAM_ERRORS, RetryableStreamError, call_with_retries
 
 
@@ -178,6 +182,10 @@ def _run_job(wiki_dir: Path, schema: str, day: date, run: dict, i: int,
     if not _well_formed(response):
         print(f"[Retra] Wiki job {page} failed")
         return False
+    if page != NEW_PAGES_JOB and (error := _edit_error(existing.get(page, ""), response, page)):
+        # Nothing is written, so the job stays pending and the next run retries it.
+        print(f"[Retra] Wiki job {page} failed: {error}")
+        return False
 
     # Saved under the same lock as the pages, so the manifest always
     # describes the pages on disk even when two compiles race.
@@ -256,7 +264,9 @@ def compile_week(end_date: date = None) -> bool:
     response = _call_claude(prompt)
 
     if _well_formed(response):
-        _write_and_record(wiki_dir, response, "weekly-rollup", end_date)
+        # A rollup that also returned other pages whole ran out of output.
+        rollups = {p for p in existing_pages if p.startswith("rollups/")}
+        _write_and_record(wiki_dir, response, "weekly-rollup", end_date, editable=rollups)
         print(f"[Retra] Weekly rollup compiled")
         return True
     print(f"[Retra] Weekly rollup failed")
@@ -385,7 +395,7 @@ OUTPUT FORMAT for saved insights:
 def _read_existing_pages(wiki_dir: Path) -> dict[str, str]:
     """Read all existing wiki pages into a dict of {relative_path: content}."""
     pages = {}
-    for subdir in ["projects", "patterns", "learning", "people", "rollups", "insights"]:
+    for subdir in _CATEGORY_DIRS:
         dir_path = wiki_dir / subdir
         if dir_path.exists():
             for f in dir_path.glob("*.md"):
@@ -434,10 +444,10 @@ def _save_day_entry(day: date, entry: dict, replace: bool = False):
 
 
 def _well_formed(response: Optional[str]) -> bool:
-    """A response with at least one complete file block. Every job is asked
-    for at least one, so none at all means the output was cut off or
-    malformed, not that nothing changed."""
-    return bool(response) and _FILE_BLOCK_RE.search(response) is not None
+    """A response with at least one complete file or edit block. Every job
+    is asked for at least one, so none at all means the output was cut off
+    or malformed, not that nothing changed."""
+    return bool(response) and (_FILE_BLOCK_RE.search(response) or _EDIT_BLOCK_RE.search(response)) is not None
 
 
 _ALIASES_RE = re.compile(r"^aliases:[ \t]*(?:\[(.*?)\]|\n((?:[ \t]*-[ \t]*.+\n?)+)|(\S.*))$", re.M)
@@ -507,9 +517,8 @@ def _plan_jobs(existing_pages: dict[str, str], records: list["compile_input.Reco
                flagged: set[str] = frozenset()) -> list[tuple[str, list["compile_input.Record"]]]:
     """One job per page the day's records touch, with only those records,
     plus one per `flagged` page (claims needing a decision), then a
-    NEW_PAGES_JOB for attributed sessions and spans no page claims. The
-    day's stats go to every patterns/ page (or to the new-pages job while
-    there are none)."""
+    NEW_PAGES_JOB for attributed sessions and spans no page claims, which
+    also gets the day's stats."""
     pages = {p: c for p, c in existing_pages.items() if p not in ("index.md", "log.md")}
     names = {p: _page_names(p, c) for p, c in pages.items()}
     by_page: dict[str, list] = {p: [] for p in pages}
@@ -524,12 +533,8 @@ def _plan_jobs(existing_pages: dict[str, str], records: list["compile_input.Reco
             by_page[p].append(r)
         if not targets and r.kind in ("session", "span") and r.projects:
             unclaimed.append(r)
-    patterns = [p for p in pages if p.startswith("patterns/")]
-    if day_record:
-        for p in patterns:
-            by_page[p].insert(0, day_record)
-        if unclaimed and not patterns:
-            unclaimed.insert(0, day_record)
+    if day_record and unclaimed:
+        unclaimed.insert(0, day_record)
     jobs = [(p, recs) for p, recs in sorted(by_page.items()) if recs or p in flagged]
     if unclaimed:
         jobs.append((NEW_PAGES_JOB, unclaimed))
@@ -584,18 +589,45 @@ def _build_page_prompt(schema: str, day: str, existing_pages: dict[str, str], pa
 TASK: Run the INGEST operation as defined in the schema, for this page only.
 
 # Rules
-1. Update the page incrementally: keep its structure and existing facts, and add
-   a single dated entry for {day}. No filler sections or repeated prose.
+1. Update the page incrementally: add a single dated entry for {day} where the
+   page keeps its dated entries, and bring up to date the short sections
+   (status, totals, decisions) that {day} changes. Everything you don't edit
+   stays as it is. No filler sections or repeated prose. If the page already
+   has an entry for {day}, bring that one up to date (replace it when it has
+   its own heading, else add only what it lacks); never add a second one.
 2. Only use records that are about this page's subject; ignore the rest.
 3. After each fact you add, cite the records it comes from in parentheses,
    e.g. (retra://session/abc123). Use only references from <records>.
 4. {CONFIDENCE_RULES}
-5. Output only this page, complete, and nothing else.
+5. Output only your edits to this page, never the whole page.
 
-OUTPUT FORMAT:
-===FILE: {page}===
-(full file content here)
-===END_FILE==="""
+{_EDIT_FORMAT.replace("PAGE_PATH", page).replace("DAY", day)}"""
+
+
+_EDIT_FORMAT = """OUTPUT FORMAT:
+===EDIT: PAGE_PATH===
+@@ add top ## Sessions
+### DAY
+- (the new entry)
+@@ replace ## Total Time
+(the section's new body, without its heading line)
+===END_EDIT===
+
+Each operation starts with a line `@@ <operation> <heading>`, where <heading>
+is a heading line that is already on the page, copied exactly with its #
+marks (if the page has it twice, the first one is meant). The lines up to the
+next `@@` line are the operation's text; nothing closes an operation. A
+section runs from its heading to
+the next heading of the same or a higher level, subsections included.
+- `@@ replace <heading>`: your text becomes the section's whole body. Only for
+  short sections; never to add an entry to a long one.
+- `@@ add top <heading>` / `@@ add bottom <heading>`: your text is added at the
+  start / end of that section. Follow the order the page already uses.
+- `@@ insert after <heading>` / `@@ insert before <heading>`: your text, which
+  starts with its own new heading line, becomes a new section right after /
+  before that section.
+Don't edit the frontmatter; `updated:` is set for you. If the records add
+nothing to this page, output the EDIT block with no operations."""
 
 
 def _build_new_pages_prompt(schema: str, day: str, existing_pages: dict[str, str],
@@ -691,8 +723,8 @@ OUTPUT FORMAT:
 (full file content)
 ===END_FILE===
 
-Output the weekly rollup file and any other pages that need updating.
-Always include updated index.md and log.md."""
+Output the weekly rollup file, rollups/week-YYYY-WNN.md, and nothing else.
+Other pages are not rewritten here; index.md and log.md are kept for you."""
 
 
 def _build_lint_prompt(schema: str, existing_pages: dict[str, str]) -> str:
@@ -735,6 +767,14 @@ def _call_claude(prompt: str, record_errors: bool = True) -> Optional[str]:
     """
     note_error = pipeline_status.note_error if record_errors else (lambda msg: None)
     settings = get_settings()
+
+    if llm.provider_for("wiki") == "openai":
+        try:
+            return llm.openai_chat(prompt, max_tokens=32000, timeout=600, label="Wiki compile")
+        except Exception as e:
+            print(f"[Retra] Model error: {e}")
+            note_error(f"Model: {e}")
+            return None
 
     api_key = settings.ai.claude_api_key
     if not api_key:
@@ -829,7 +869,7 @@ def _write_and_record(wiki_dir: Path, response: str, kind: str, when: date,
     other processes can't interleave; `after` gets the pages written."""
     with wiki_history.lock():
         wiki_history.commit(wiki_dir, f"before {kind} {when.isoformat()}: earlier state and manual edits")
-        written = _apply_wiki_updates(wiki_dir, response, editable)
+        written = _apply_wiki_updates(wiki_dir, response, editable, day=when.isoformat())
         if post_write:  # D1: claims decisions and sources/verified stamps
             post_write(wiki_dir, response, written)
         summary = _summarize_written(written)
@@ -841,8 +881,13 @@ def _write_and_record(wiki_dir: Path, response: str, kind: str, when: date,
     return written
 
 
-def _apply_wiki_updates(wiki_dir: Path, response: str, editable: Optional[set[str]] = None) -> list[str]:
+def _apply_wiki_updates(wiki_dir: Path, response: str, editable: Optional[set[str]] = None,
+                        day: Optional[str] = None) -> list[str]:
     """Parse the LLM response and write files. Returns list of relpaths written.
+
+    A page comes back whole (===FILE===, how new pages arrive) or as edits to
+    the page on disk (===EDIT===, see _apply_edit); `day` goes into an edited
+    page's `updated:`. An edit that doesn't apply cleanly changes nothing.
 
     Only `<category>/<name>.md` paths inside the wiki are written (see
     _safe_wiki_path): the prompt carries window titles and screen text, so
@@ -880,14 +925,153 @@ def _apply_wiki_updates(wiki_dir: Path, response: str, editable: Optional[set[st
         written.append(filepath)
         print(f"  Updated: {filepath}")
 
+    for filepath, edit in _EDIT_BLOCK_RE.findall(response):
+        filepath = filepath.strip()
+        full_path = _safe_wiki_path(wiki_dir, filepath)
+        if full_path is None or not full_path.exists() or filepath in written:
+            if full_path is None or not full_path.exists():
+                print(f"  Rejected (edit to a page that doesn't exist): {filepath!r}")
+            continue
+        if editable is not None and filepath not in editable:
+            print(f"  Rejected (existing page not shown to the compiler): {filepath}")
+            continue
+        old = full_path.read_text(encoding="utf-8")
+        try:
+            new = _apply_edit(old, edit, day)
+        except EditRejected as e:
+            print(f"  Rejected (edit doesn't apply): {filepath}: {e}")
+            continue
+        if new != old:
+            full_path.write_text(new, encoding="utf-8")
+            written.append(filepath)
+            print(f"  Updated: {filepath}")
+
     _rebuild_index(wiki_dir)
     return written
+
+
+# ── Edits to a page ──────────────────────────────────────────────────────
+
+
+class EditRejected(ValueError):
+    """An EDIT block that can't be applied as written."""
+
+
+_OP_RE = re.compile(r"^@@ (replace|add top|add bottom|insert after|insert before) (#{1,6} \S.*?)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6}) +(\S.*?)\s*$")
+_UPDATED_RE = re.compile(r"^updated:.*$", re.M)
+
+
+def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
+    """(line index, level, text) of each heading, skipping the frontmatter
+    and fenced code."""
+    out, fenced = [], False
+    start = 0
+    if lines and lines[0].strip() == "---":
+        start = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+    for i in range(start, len(lines)):
+        if lines[i].lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and (m := _HEADING_RE.match(lines[i])):
+            out.append((i, len(m.group(1)), m.group(2)))
+    return out
+
+
+def _section(lines: list[str], heading: str) -> tuple[int, int]:
+    """The line range [heading line, end) of the first section with this
+    heading: the same level and text, else the same text at any level."""
+    m = _HEADING_RE.match(heading)
+    level, text = len(m.group(1)), m.group(2).casefold()
+    found = _headings(lines)
+    at = next((n for n, h in enumerate(found) if h[1] == level and h[2].casefold() == text), None)
+    if at is None:
+        at = next((n for n, h in enumerate(found) if h[2].casefold() == text), None)
+    if at is None:
+        raise EditRejected(f"no heading {heading!r} on the page")
+    start, level, _ = found[at]
+    end = next((h[0] for h in found[at + 1:] if h[1] <= level), len(lines))
+    return start, end
+
+
+def _row_kind(line: str) -> Optional[str]:
+    if line.lstrip().startswith("|"):
+        return "table"
+    return "list" if re.match(r"\s*(?:[-*+]|\d+[.)]) ", line) else None
+
+
+def _apply_edit(content: str, edit: str, day: Optional[str] = None) -> str:
+    """Apply an EDIT block's operations to a page, all or none (raises
+    EditRejected). See _EDIT_FORMAT for what the model is told."""
+    ops: list[tuple[str, str, list[str]]] = []
+    closed = False  # the model sometimes ends an operation with a bare `@@ end`
+    for line in edit.split("\n"):
+        if re.fullmatch(r"@@(?: end)?\s*", line):
+            closed = True
+        elif line.startswith("@@"):
+            if not (m := _OP_RE.match(line)):
+                raise EditRejected(f"not an operation: {line.strip()[:80]!r}")
+            ops.append((m.group(1), m.group(2), []))
+            closed = False
+        elif ops and not closed:
+            ops[-1][2].append(line)
+        elif line.strip():
+            raise EditRejected(f"text outside an operation: {line.strip()[:80]!r}")
+    if not ops:
+        return content
+
+    lines = content.split("\n")
+    for verb, heading, body in ops:
+        while body and not body[0].strip():
+            body = body[1:]
+        while body and not body[-1].strip():
+            body = body[:-1]
+        if not body:
+            raise EditRejected(f"{verb} {heading}: no text")
+        if verb.startswith("insert") and not _HEADING_RE.match(body[0]):
+            raise EditRejected(f"{verb} {heading}: the text must start with its own heading")
+        start, end = _section(lines, heading)
+        while end > start + 1 and not lines[end - 1].strip():
+            end -= 1  # trailing blank lines belong to the gap, not the section
+        first = next((i for i in range(start + 1, end) if lines[i].strip()), None)
+        if verb == "replace":
+            lines[start + 1:end] = ["", *body]
+        elif verb == "add top":
+            # A new list item or table row joins the ones there, with no blank line.
+            if first is not None and _row_kind(body[-1]) and _row_kind(body[-1]) == _row_kind(lines[first]):
+                lines[first:first] = body
+            else:
+                lines[start + 1:start + 1] = ["", *body]
+        elif verb == "add bottom":
+            joins = first is not None and _row_kind(body[0]) and _row_kind(body[0]) == _row_kind(lines[end - 1])
+            lines[end:end] = body if joins else ["", *body]
+        elif verb == "insert after":
+            lines[end:end] = ["", *body]
+        else:  # insert before
+            lines[start:start] = [*body, ""]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+    if day and text.startswith("---\n") and (end := text.find("\n---", 4)) >= 0:
+        text = _UPDATED_RE.sub(f"updated: {day}", text[:end], count=1) + text[end:]
+    return text
+
+
+def _edit_error(content: str, response: str, page: str) -> Optional[str]:
+    """Why the response's edits to `page` can't be applied, or None."""
+    for path, edit in _EDIT_BLOCK_RE.findall(response):
+        if path.strip() == page:
+            try:
+                _apply_edit(content, edit)
+            except EditRejected as e:
+                return str(e)
+    return None
 
 
 # ── Deterministic index.md + log.md maintenance ──────────────────────────
 
 
-_CATEGORY_DIRS = ("projects", "patterns", "learning", "people", "rollups", "insights")
+# No "patterns": the daily focus and distraction diaries were retired. They
+# grew by a row a day, nobody read them, and the vision says not to invest
+# there (see vision.md, "Where it doesn't pay off").
+_CATEGORY_DIRS = ("projects", "learning", "people", "rollups", "insights")
 
 
 _PAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$", re.I)

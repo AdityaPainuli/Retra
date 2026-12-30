@@ -25,11 +25,22 @@ writing = ["Obsidian", "Notion", "Bear", "Notes", "Craft"]
 learning = ["Anki", "Kindle", "Books"]
 
 [ai]
-provider = "claude"                      # "claude" or "ollama"
+provider = "claude"                      # "claude", "ollama" or "openai"
 claude_model = "claude-sonnet-5-5"
 # claude_api_key = "sk-..."             # or set ANTHROPIC_API_KEY env var
 ollama_model = "llama3.1:8b"
 ollama_url = "http://localhost:11434"
+# provider = "openai" is any OpenAI-compatible endpoint (vLLM, LM Studio, a
+# self-hosted Qwen). The key comes from the env var named here (.env works).
+# openai_base_url = "http://localhost:8000/v1"
+# openai_model = "qwen-assistant"
+# openai_api_key_env = "OPENAI_API_KEY"
+#
+# A provider per job, where it differs from `provider`:
+# [ai.tasks]
+# summary = "openai"
+# commitments = "openai"                # default: headless Claude Code (claude -p)
+# wiki = "claude"
 
 [obsidian]
 vault_path = "~/Documents/Obsidian/MyVault"

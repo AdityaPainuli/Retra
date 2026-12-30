@@ -296,3 +296,16 @@ def test_a_stop_kills_the_running_model(retra, tmp_path, monkeypatch):
     with pytest.raises(cm.Stopped):
         cm.run_claude("hi", should_stop=lambda: time.monotonic() - started > 0.5)
     assert time.monotonic() - started < 5
+
+
+def test_a_model_slow_to_read_its_prompt_still_gets_all_of_it(retra, tmp_path, monkeypatch):
+    """A prompt bigger than a pipe buffer, and a claude that takes over a
+    second to start reading: it used to wait for the rest forever."""
+    fake = tmp_path / "claude"
+    fake.write_text('#!/bin/sh\nsleep 1.5\nn=$(wc -c | tr -d " ")\n'
+                    'printf \'{"structured_output": {"chars": %s}}\' "$n"\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(cm, "claude_bin", lambda: str(fake))
+    monkeypatch.setattr(cm, "WORK_DIR", tmp_path / "work")
+    monkeypatch.setattr(cm, "RUN_TIMEOUT", 15)
+    assert cm.run_claude("x" * 300_000) == {"chars": 300_000}
