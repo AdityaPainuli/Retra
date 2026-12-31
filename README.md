@@ -184,6 +184,10 @@ python main.py start
 | `python main.py wiki-diff [date]`   | Show what the last compile (or that day's) changed      |
 | `python main.py ask "question"`     | Query the wiki with a question                          |
 | `python main.py backfill`           | Compile all existing daily notes into wiki              |
+| `python main.py ontology`           | Rebuild people, organizations, projects, interests and topics from stored records |
+| `python main.py ontology same <Type> "<keep>" "<other>"` | Decide two names are one entity   |
+| `python main.py ontology different <Type> "<a>" "<b>"` | Decide two names are not the same, so it stops asking |
+| `python main.py ontology not <Type> "<name>"` | Decide a name is not an entity of that type   |
 | `python main.py mcp`                | Run the read-only MCP server (stdio) for local agents   |
 | `python main.py mcp-usage`          | Show how often agents called the MCP server, per week   |
 | `python main.py wiki-eval [--pages N]` | Check sampled wiki claims against the raw records    |
@@ -265,6 +269,11 @@ retra/
 │   ├── compile_input.py        # The wiki compile's input: a day's records with retra:// refs
 │   ├── wiki_compiler.py        # LLM wiki compiler (per-page ingest jobs, rollup, lint, query)
 │   └── wiki_history.py         # Git history of every wiki compile (data/wiki.git)
+├── ontology/
+│   ├── retra.json              # The blueprint: kinds of thing, what identifies each, links, rules
+│   ├── schema.py               # Loads the blueprint and checks a built graph against its rules
+│   ├── build.py                # Builds the graph from stored records (no model call)
+│   └── decisions.py            # What I decided about my own data (data/ontology_decisions.json)
 ├── mcp_server/
 │   ├── server.py               # Read-only MCP tools for local agents (stdio)
 │   ├── install.py              # `install <agent>`: MCP entry + skill for claude, codex, cursor
@@ -379,6 +388,15 @@ python main.py ask "What are my distraction patterns?"
 ```
 
 Or use the **Wiki** page in the dashboard to browse, search, and ask questions interactively.
+
+### Ontology
+
+`ontology/retra.json` is the blueprint of what Retra knows about: five kinds of thing with an identity (Person, Organization, Project, Interest, Topic), five kinds of record that point at them (Commitment, Meeting, Session, Commit, Fact), the links allowed between them, and the rules. `python main.py ontology` builds the graph from the records already stored, with no model call, in a couple of seconds.
+
+- **Identity comes from key fields, never the name.** A person is their email, a project is its repository (every worktree and clone that shares a commit is the same project), an organization is its domain.
+- **Names join an entity only through a written rule**, and the rule is stored with the alias. What the rules can't settle is asked (`Dan (Tara)`: the same person?), not guessed.
+- **Your answers are kept** in `data/ontology_decisions.json` and win over every rule: `ontology same`, `ontology different`, `ontology not`, `ontology project "<wiki page>"`, `ontology name`. Interests are declared there too, as lists of sites and calendar words; their hours are counted.
+- **The graph is a view.** It lives in the `entities`, `entity_aliases`, `entity_edges` and `entity_refs` tables and is replaced whole on every build, so a new rule or decision fixes every past record at once. It is checked against the blueprint's rules first and not written if it breaks one.
 
 ### MCP Server
 
