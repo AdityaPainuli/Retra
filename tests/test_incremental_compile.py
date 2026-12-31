@@ -347,3 +347,158 @@ def test_private_content_never_reaches_the_prompt(compiler):
         assert "SECRET" not in text
         assert "1Password" not in text and "chase.com" not in text and "bank" not in text.lower()
     assert "fine prompt" in prompts and "retra code" in prompts
+
+
+# ── Edits: the model returns what changed, never the whole page ──
+
+PAGE = """---
+title: X
+updated: 2026-01-01
+---
+# X
+
+## Total Time
+
+1h
+
+## Sessions
+
+### 2026-11-04
+- old
+
+## People
+
+- Ana
+"""
+
+
+def test_edit_operations_change_only_their_sections():
+    out = wiki_compiler._apply_edit(PAGE, (
+        "@@ replace ## Total Time\n2h\n"
+        "@@ add top ## Sessions\n### 2026-11-05\n- new\n"
+        "@@ add bottom ## People\n- Bo\n"
+        "@@ insert before ## People\n## Decisions\n\n- ship\n"
+        "@@ insert after ### 2026-11-04\n### 2026-11-03\n- older\n"), day="2026-11-05")
+    assert out == """---
+title: X
+updated: 2026-11-05
+---
+# X
+
+## Total Time
+
+2h
+
+## Sessions
+
+### 2026-11-05
+- new
+
+### 2026-11-04
+- old
+
+### 2026-11-03
+- older
+
+## Decisions
+
+- ship
+
+## People
+
+- Ana
+- Bo
+"""
+
+
+def test_an_edit_that_cannot_be_applied_is_rejected_whole():
+    good = "@@ replace ## Total Time\n2h\n"
+    for bad in ("@@ replace ## Nowhere\nx\n",              # no such heading
+                "@@ rewrite ## Sessions\nx\n",             # no such operation
+                "@@ insert after ## Sessions\nno heading\n",
+                "@@ add top ## Sessions\n",                 # nothing to add
+                ):
+        with pytest.raises(wiki_compiler.EditRejected):
+            wiki_compiler._apply_edit(PAGE, good + bad)
+    with pytest.raises(wiki_compiler.EditRejected):
+        wiki_compiler._apply_edit(PAGE, "stray text\n" + good)
+    assert wiki_compiler._apply_edit(PAGE, "") == PAGE, "no operations: nothing to add"
+
+
+def test_a_stray_closing_line_ends_an_operation():
+    plain = wiki_compiler._apply_edit(PAGE, "@@ replace ## Total Time\n2h\n")
+    assert wiki_compiler._apply_edit(PAGE, "@@ replace ## Total Time\n2h\n@@ end\n\n") == plain
+    with pytest.raises(wiki_compiler.EditRejected):
+        wiki_compiler._apply_edit(PAGE, "@@ replace ## Total Time\n2h\n@@ end\nleft over\n")
+
+
+def test_a_weekly_rollup_writes_only_its_own_page(compiler, monkeypatch):
+    daylens = compiler.wiki.parent / "Retra"
+    daylens.mkdir(exist_ok=True)
+    (daylens / "2026-11-08.md").write_text("# Sunday\nnote\n")
+    monkeypatch.setattr(wiki_compiler, "_get_daylens_dir", lambda: daylens)
+    before = (compiler.wiki / "projects" / "retra.md").read_text()
+    prompts = []
+    monkeypatch.setattr(wiki_compiler, "_call_claude", lambda p, **kw: prompts.append(p) or (
+        "===FILE: rollups/week-2026-W45.md===\n# Week 45\nsummary\n===END_FILE===\n"
+        "===FILE: projects/retra.md===\n# Retra\nrewritten whole\n===END_FILE===\n"))
+
+    assert wiki_compiler.compile_week(date(2026, 11, 8))
+    assert "summary" in (compiler.wiki / "rollups" / "week-2026-W45.md").read_text()
+    assert (compiler.wiki / "projects" / "retra.md").read_text() == before
+    assert "and nothing else" in prompts[0]
+
+
+def test_edits_join_lists_and_tables_and_skip_headings_in_code():
+    page = "# X\n\n## Log\n\n| Day | Min |\n|---|---|\n| Mon | 5 |\n\n## Notes\n\n- a\n\n```\n## Log\n```\n"
+    out = wiki_compiler._apply_edit(page, "@@ add bottom ## Log\n| Tue | 9 |\n@@ add top ## Notes\n- b\n")
+    assert "| Mon | 5 |\n| Tue | 9 |\n\n## Notes\n\n- b\n- a\n\n```\n## Log\n```\n" in out
+
+
+def test_a_page_job_asks_for_edits_and_applies_them(compiler):
+    page = compiler.wiki / "projects" / "retra.md"
+    page.write_text("---\ntitle: Retra\naliases: [daylens]\nupdated: 2026-01-01\n---\n# Retra\n\n## Sessions\n\n"
+                    + "".join(f"### 2026-10-{d:02d}\n- work\n\n" for d in range(30, 0, -1)))
+    before = page.read_text()
+
+    def reply(prompt):
+        if 'path="projects/retra.md"' in prompt:
+            assert "===EDIT: projects/retra.md===" in prompt and "never the whole page" in prompt
+            return "===EDIT: projects/retra.md===\n@@ add top ## Sessions\n### 2026-11-05\n- server.py\n===END_EDIT===\n"
+        return _page_reply(prompt) if '<page path="' in prompt else wiki_compiler.NO_NEW_PAGES
+    compiler.reply = reply
+    compiler.run()
+    after = page.read_text()
+    assert "## Sessions\n\n### 2026-11-05\n- server.py\n\n### 2026-10-30\n" in after
+    assert "updated: 2026-11-05" in after
+    assert after.replace("### 2026-11-05\n- server.py\n\n", "").replace("2026-11-05", "2026-01-01") == before
+    assert "projects/retra.md" in compiler.manifest()["pages"]
+    assert compiler.run() == [], "the day is done"
+
+
+def test_a_bad_edit_fails_its_job_and_writes_nothing(compiler):
+    page = compiler.wiki / "projects" / "retra.md"
+    before = page.read_text()
+    compiler.reply = lambda prompt: (
+        "===EDIT: projects/retra.md===\n@@ add top ## Not There\n- x\n===END_EDIT===\n"
+        if 'path="projects/retra.md"' in prompt
+        else _page_reply(prompt) if '<page path="' in prompt else wiki_compiler.NO_NEW_PAGES)
+    compiler.run()
+    assert page.read_text() == before
+    assert json.loads(pipeline_status.PIPELINE_STATUS_PATH.read_text())["wiki"]["ok"] is False
+    compiler.reply = None
+    assert _pages(compiler.run()) == ["projects/retra.md"], "only the failed job runs again"
+
+
+def test_patterns_pages_are_neither_compiled_nor_written(compiler):
+    (compiler.wiki / "patterns").mkdir()
+    old = compiler.wiki / "patterns" / "focus-trends.md"
+    old.write_text("# Focus\nOLD DIARY\n")
+    compiler.reply = lambda prompt: (
+        _page_reply(prompt) + "===FILE: patterns/distraction-patterns.md===\n# New diary\n===END_FILE===\n"
+        if '<page path="' in prompt else wiki_compiler.NO_NEW_PAGES)
+    prompts = compiler.run()
+    assert _pages(prompts) == ["projects/chatty-insights.md", "projects/retra.md"]
+    assert not any("patterns/" in p for p in prompts)
+    assert old.read_text() == "# Focus\nOLD DIARY\n"
+    assert not (compiler.wiki / "patterns" / "distraction-patterns.md").exists()
