@@ -498,6 +498,58 @@ class Database:
                 );
             """)
 
+            # The graph ontology/retra.json describes (ontology/build.py):
+            # people, organizations, projects and interests, each with one
+            # identity, the names that resolve to it, and which records point
+            # at it. A view over the tables above, replaced whole on every
+            # build; what I decide about it lives in data/ontology_decisions.json.
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS entities (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    fields TEXT NOT NULL DEFAULT '{}',
+                    sources TEXT NOT NULL DEFAULT '[]',
+                    first_seen TEXT,
+                    last_seen TEXT,
+                    ontology_version TEXT NOT NULL,
+                    UNIQUE (type, key)
+                );
+                CREATE TABLE IF NOT EXISTS entity_aliases (
+                    type TEXT NOT NULL,
+                    alias_norm TEXT NOT NULL,
+                    alias TEXT NOT NULL,
+                    entity_id TEXT NOT NULL REFERENCES entities(id),
+                    rule TEXT NOT NULL,
+                    PRIMARY KEY (type, alias_norm)
+                );
+                CREATE TABLE IF NOT EXISTS entity_edges (
+                    src TEXT NOT NULL REFERENCES entities(id),
+                    edge TEXT NOT NULL,
+                    dst TEXT NOT NULL REFERENCES entities(id),
+                    rule TEXT NOT NULL,
+                    PRIMARY KEY (src, edge, dst)
+                );
+                CREATE TABLE IF NOT EXISTS entity_refs (
+                    entity_id TEXT NOT NULL REFERENCES entities(id),
+                    edge TEXT NOT NULL,
+                    record_kind TEXT NOT NULL,
+                    record_ref TEXT NOT NULL,
+                    at TEXT,
+                    PRIMARY KEY (entity_id, edge, record_kind, record_ref)
+                );
+                CREATE INDEX IF NOT EXISTS idx_entity_refs_record ON entity_refs(record_kind, record_ref);
+                CREATE TABLE IF NOT EXISTS entity_review (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    command TEXT
+                );
+            """)
+
     # ── Window Events ─────────────────────────────────────────────
 
     def insert_event(self, event: WindowEvent) -> int:

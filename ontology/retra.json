@@ -1,0 +1,141 @@
+{
+  "schema": "retra.ontology/v1",
+  "id": "work-memory",
+  "version": "0.1.0",
+  "description": "The kinds of things Retra knows about, how each one gets its identity, and how they connect. Records stay in their own tables; the graph built from this file is a view over them and is rebuilt from scratch on every run.",
+  "value_types": ["string", "int", "bool", "date", "datetime", "email", "url", "path", "minutes", "enum"],
+  "entities": [
+    {
+      "name": "Person",
+      "layer": "identity",
+      "description": "One human. Never a team, a shared mailbox, a bot or an app.",
+      "key": ["email"],
+      "key_fallback": ["name_norm"],
+      "fields": {
+        "name": {"type": "string", "required": true},
+        "name_norm": {"type": "string", "required": true, "derived": "lowercase, honorifics and text in brackets removed"},
+        "email": {"type": "email"},
+        "is_me": {"type": "bool", "derived": "the calendar's own address, or the author of most commits"},
+        "last_contact": {"type": "datetime", "derived": "latest meeting, chat or commitment"}
+      },
+      "sources": ["calendar_events.attendees", "commitments.who", "Slack and WhatsApp window titles", "git_commits.author", "wiki people/ pages"]
+    },
+    {
+      "name": "Organization",
+      "layer": "identity",
+      "description": "A company, client, school or community that people and projects belong to.",
+      "key": ["domain"],
+      "key_fallback": ["name_norm"],
+      "fields": {
+        "name": {"type": "string", "required": true},
+        "name_norm": {"type": "string", "derived": "lowercase, spaces and punctuation dropped"},
+        "domain": {"type": "string"}
+      },
+      "sources": ["email domains", "Slack workspace names", "team names in commitments", "repo owners"]
+    },
+    {
+      "name": "Project",
+      "layer": "identity",
+      "description": "One body of work of mine: a repository with all its worktrees and clones, or a working folder with no repository.",
+      "key": ["remote"],
+      "key_fallback": ["root_path"],
+      "fields": {
+        "name": {"type": "string", "required": true},
+        "remote": {"type": "url", "note": "host/owner/name of the repository"},
+        "root_path": {"type": "path"},
+        "kind": {"type": "enum", "values": ["work", "personal", "open_source", "study"],
+                 "derived": "work if an organization owns it, personal if its repository is mine, open_source if someone else's; a decision overrides"},
+        "first_active": {"type": "datetime", "derived": "earliest commit or session"},
+        "last_active": {"type": "datetime", "derived": "latest commit or session"}
+      },
+      "sources": ["git_commits", "agent_sessions", "window_events.project_hint", "wiki projects/ pages"]
+    },
+    {
+      "name": "Interest",
+      "layer": "identity",
+      "description": "Something I spend time on outside a project: a hobby, entertainment, study, health. Declared by me as a list of signals (sites, apps, calendar words); never guessed from content.",
+      "key": ["slug"],
+      "source": "declared",
+      "fields": {
+        "slug": {"type": "string", "required": true},
+        "name": {"type": "string", "required": true},
+        "kind": {"type": "enum", "required": true, "values": ["hobby", "entertainment", "study", "health", "career", "social"]},
+        "hours": {"type": "minutes", "derived": "time on its sites plus its calendar events"},
+        "last_seen": {"type": "datetime", "derived": "latest matching activity"}
+      },
+      "sources": ["url_events", "calendar_events"]
+    },
+    {
+      "name": "Topic",
+      "layer": "identity",
+      "description": "Something I read about or study that is not mine: a tool, someone else's repository, a subject. It has a wiki page but no folder, commits or sessions of mine.",
+      "key": ["slug"],
+      "fields": {
+        "slug": {"type": "string", "required": true},
+        "name": {"type": "string", "required": true}
+      },
+      "sources": ["wiki projects/ pages with no folder of mine", "wiki learning/ pages"]
+    },
+    {"name": "Commitment", "layer": "record", "table": "commitments", "key": ["id"],
+     "description": "Something I promised someone, or they promised me. Status is derived from later evidence."},
+    {"name": "Meeting", "layer": "record", "table": "calendar_events", "key": ["event_id"],
+     "description": "A calendar event."},
+    {"name": "Session", "layer": "record", "table": "agent_sessions", "key": ["session_id"],
+     "description": "One coding-agent session."},
+    {"name": "Commit", "layer": "record", "table": "git_commits", "key": ["sha"],
+     "description": "One git commit, counted once however many worktrees hold it."},
+    {"name": "Fact", "layer": "record", "table": "wiki_claims", "key": ["id"],
+     "description": "A statement the wiki holds true, with its evidence. Newer wins, the old one is kept."}
+  ],
+  "edges": [
+    {"name": "MEMBER_OF", "from": "Person", "to": "Organization", "card": "many_to_many",
+     "derived": "the person's email domain, or the Slack workspace a chat with them is in"},
+    {"name": "PART_OF", "from": "Project", "to": "Project", "card": "many_to_one",
+     "derived": "its folder is inside the other project's folder"},
+    {"name": "OWNED_BY", "from": "Project", "to": "Organization", "card": "many_to_one",
+     "derived": "the repository owner or a folder on its path is the organization's name"},
+    {"name": "OWED_TO", "from": "Commitment", "to": ["Person", "Organization"], "card": "many_to_one",
+     "derived": "I promised them"},
+    {"name": "OWED_BY", "from": "Commitment", "to": ["Person", "Organization"], "card": "many_to_one",
+     "derived": "they promised me"},
+    {"name": "ATTENDED_BY", "from": "Meeting", "to": "Person", "card": "many_to_many"},
+    {"name": "AUTHORED_BY", "from": "Commit", "to": "Person", "card": "many_to_one"},
+    {"name": "IN_PROJECT", "from": ["Session", "Commit"], "to": "Project", "card": "many_to_one",
+     "derived": "the folder it ran in"},
+    {"name": "ABOUT", "from": ["Fact", "Commitment"], "to": ["Project", "Person", "Organization", "Interest", "Topic"], "card": "many_to_many",
+     "derived": "a fact's subject; the project of the session a commitment was made in"}
+  ],
+  "rules": [
+    {"id": "RT-01", "kind": "required", "class": "*", "severity": "violation",
+     "message": "Every required field is present"},
+    {"id": "RT-02", "kind": "unique_key", "class": "*", "severity": "violation",
+     "message": "Identity comes from the key fields, never the display name. Same key is one entity; different keys are never merged by similarity"},
+    {"id": "RT-03", "kind": "endpoints", "edge": "*", "severity": "violation",
+     "message": "Edges only between the declared from/to classes"},
+    {"id": "RT-04", "kind": "evidence", "class": "*", "severity": "violation",
+     "message": "Every entity names at least one source it was seen in"},
+    {"id": "RT-05", "kind": "merge", "class": "Person", "name": "first_name_unique",
+     "logic": "A one-word name that is the first word of exactly one known person is that person. Two or more candidates: asked, not guessed"},
+    {"id": "RT-06", "kind": "merge", "class": "Project", "name": "shared_history",
+     "logic": "Folders that hold the same commit are one project (worktrees and clones)"},
+    {"id": "RT-07", "kind": "merge", "class": "Organization", "name": "same_letters",
+     "logic": "A name that equals a domain's first label once spaces and punctuation are dropped is that organization (Acme Labs = acmelabs.com)"},
+    {"id": "RT-08", "kind": "exclude", "class": "Person", "name": "not_a_person",
+     "logic": "Bots, apps, shared mailboxes and team names are never people. A team name points to its organization"},
+    {"id": "RT-09", "kind": "exclude", "class": "Project", "name": "owned_evidence",
+     "logic": "A project needs a folder of mine. A wiki page with no folder is a Topic until I say it is a project; a repository only seen in the browser is nothing"},
+    {"id": "RT-10", "kind": "exclude", "class": "*", "name": "private",
+     "logic": "A record that matches the privacy blocklist creates nothing"},
+    {"id": "RT-11", "kind": "derived", "class": "*",
+     "logic": "Status, last contact, activity dates and hours are computed from records on every build, never extracted by a model"},
+    {"id": "RT-12", "kind": "decision", "class": "*",
+     "logic": "What I decide (these two are the same, this is not a person) wins over every rule and survives rebuilds"}
+  ],
+  "settings": {
+    "public_email_domains": ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "proton.me", "protonmail.com"],
+    "mailbox_words": ["dev", "interview", "hr", "info", "support", "noreply", "no-reply", "team", "work", "admin", "careers", "jobs", "recruiting", "hello", "contact", "calendar"],
+    "group_words": ["team", "hr", "admin", "support", "recruiter", "recruiting", "staff"],
+    "honorifics": ["mr", "mrs", "ms", "dr", "sir"],
+    "not_people": ["sentry", "linear", "github", "slack", "slackbot", "google calendar", "google drive", "hubspot", "notion", "zoom", "dependabot[bot]", "github-actions[bot]", "unknown", "someone", "me"]
+  }
+}

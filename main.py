@@ -30,6 +30,12 @@ Usage:
     python main.py commitments-scan [--days N]  Find new commitments now (headless claude -p)
     python main.py commitments [--all]  List open commitments (--all: done and dropped too)
     python main.py commitment-close <id> done|dropped|open  Close (or reopen) a commitment by hand
+    python main.py ontology            Rebuild people, organizations, projects and interests from stored records
+    python main.py ontology same <Type> "<keep>" "<other>"...  Decide these names are one entity
+    python main.py ontology different <Type> "<a>" "<b>"  Decide these two are not the same, so it stops asking
+    python main.py ontology not <Type> "<name>"   Decide this name is not an entity of that type
+    python main.py ontology project "<name>"      Decide a wiki page with no folder is a project of mine
+    python main.py ontology name <Type> "<name>" "<shown as>"  Choose the name an entity is shown under
     python main.py brief [--hook]  Print the session-start brief for this folder (--hook: read a Claude Code hook's JSON from stdin)
     python main.py wiki-eval [--pages N]  Check sampled wiki claims against the raw records
     python main.py agent-eval [--model M] [--runs N]  Score an agent's answers with and without Retra
@@ -351,6 +357,46 @@ def cmd_commitments(*args: str):
         print(f"#{c['id']:<4} {who}: {c['what']}{due}{status}  (since {c['made_at'][:10]})")
 
 
+def cmd_ontology(*args: str):
+    from config.settings import DB_PATH
+    from ontology import decisions as decisions_file
+    from ontology.build import rebuild
+    from ontology.schema import load
+    from storage.database import Database
+
+    if args:
+        types = load().identity_types()
+        need = {"same": 4, "different": 4, "not": 3, "name": 4, "project": 2}.get(args[0])
+        if need is None or len(args) < need or (args[0] != "project" and args[1] not in types):
+            print('Usage: python main.py ontology [same <Type> "<keep>" "<other>"... | different <Type> "<a>" "<b>" | not <Type> "<name>" | '
+                  f'project "<name>" | name <Type> "<name>" "<shown as>"]\nTypes: {", ".join(types)}')
+            sys.exit(1)
+        decisions = decisions_file.load()
+        if args[0] == "same":
+            decisions_file.mark_same(decisions, args[1], args[2], list(args[3:]))
+        elif args[0] == "different":
+            decisions_file.mark_different(decisions, args[1], args[2], args[3])
+        elif args[0] == "not":
+            decisions_file.mark_not(decisions, args[1], args[2])
+        elif args[0] == "project":
+            decisions_file.mark_project(decisions, args[1])
+        else:
+            decisions.names.setdefault(args[1], {})[args[2]] = args[3]
+        decisions_file.save(decisions)
+
+    graph, report = rebuild(Database(DB_PATH))
+    if not report["conforms"]:
+        print(f"[Retra] Graph breaks the ontology's rules, nothing written ({len(report['results'])} finding(s)):")
+        for r in report["results"][:20]:
+            print(f"  {r['rule_id']} {r['message']}")
+        sys.exit(1)
+    counts = {t: len(graph.of_type(t)) for t in load().identity_types()}
+    print(f"[Retra] Ontology {graph.version}: " + ", ".join(f"{n} {t.lower()}(s)" for t, n in counts.items())
+          + f"; {len(graph.refs)} record link(s), {len(graph.review)} question(s) for you")
+    for item in graph.review:
+        print(f"  ? {item['detail']}" + (f"\n      {item['command']}" if item["command"] else ""))
+
+
 def cmd_commitment_close(cid: str, status: str):
     from config.settings import DB_PATH
     from storage.database import Database
@@ -633,6 +679,7 @@ COMMANDS = {
     "commitments-scan": cmd_commitments_scan,
     "commitments": cmd_commitments,
     "commitment-close": cmd_commitment_close,
+    "ontology": cmd_ontology,
     "wiki-eval": cmd_wiki_eval,
     "agent-eval": cmd_agent_eval,
     "install": cmd_install,
@@ -653,7 +700,7 @@ def main():
         sys.exit(1)
 
     # Pass extra args to commands that accept them
-    if command in ("compile", "wiki-eval", "agent-eval", "brief", "commitments-scan", "commitments"):
+    if command in ("compile", "wiki-eval", "agent-eval", "brief", "commitments-scan", "commitments", "ontology"):
         COMMANDS[command](*sys.argv[2:])
     elif command == "drive-disconnect":
         if len(sys.argv) < 3:
