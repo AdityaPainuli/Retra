@@ -1263,6 +1263,12 @@ class Database:
                 "SELECT c.id, c.due FROM commitments c JOIN commitment_evidence e ON e.commitment_id = c.id "
                 "WHERE c.fingerprint = ? AND (e.source_ref = ? OR e.source_ref LIKE ? OR e.source_ref LIKE ?) "
                 "ORDER BY c.id DESC LIMIT 1", (fp, base_ref, base_ref + "?part=%", base_ref + "&part=%")).fetchone()
+            if source_kind == "session":
+                # Said in a session before the promise was closed: the old promise read
+                # again (another session of the same work), not a new one.
+                row = row or conn.execute(
+                    "SELECT id, due FROM commitments WHERE fingerprint = ? AND status != 'open' AND closed_at >= ? "
+                    "ORDER BY id DESC LIMIT 1", (fp, stamp)).fetchone()
             if row is None:
                 cid = conn.execute(
                     "INSERT INTO commitments (direction, who, what, due, due_text, fingerprint, made_at, last_seen) "

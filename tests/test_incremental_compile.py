@@ -305,6 +305,28 @@ def test_without_an_alias_the_repo_name_wins(compiler):
     assert len(holders) == 1 and 'path="projects/retra.md"' in holders[0]
 
 
+def _commit(path, sha):
+    with Database(compile_input.get_db().db_path)._conn() as conn:
+        conn.execute("INSERT INTO git_commits (repo_path, sha, project, repo, committed_at, author, subject) "
+                     "VALUES (?, ?, ?, NULL, '2026-10-30T10:00:00', 'Me', 'work')", (path, sha, path.rsplit("/", 1)[-1]))
+
+
+def test_a_session_in_any_worktree_lands_on_its_projects_page(compiler):
+    (compiler.wiki / "projects" / "agent.md").write_text("# Agent\nAGENT BODY\n")
+    _commit("/work/agent", "a1")
+    _commit("/work/agent-fix-login", "a1")  # the same commit: one project, by the graph
+    compiler.session("s1", "agent-fix-login", cwd="/work/agent-fix-login")
+    holders = [p for p in compiler.run() if "retra://session/s1" in p]
+    assert len(holders) == 1 and 'path="projects/agent.md"' in holders[0]
+
+
+def test_a_new_page_for_a_project_of_mine_is_named_by_the_graph(compiler):
+    _commit("/work/Side Quest", "q1")
+    compiler.session("s1", "side quest", cwd="/work/Side Quest")
+    prompt = next(p for p in compiler.run() if "retra://session/s1" in p)
+    assert "<my_projects" in prompt and "  - projects/side-quest.md: Side Quest" in prompt
+
+
 def test_every_prompt_item_carries_a_reference(compiler):
     compiler.session("s1", "retra", title="Add jobs")
     compiler.url(10, "https://github.com/AdityaPainuli/Retra/pull/15", "Retra PR 15")
@@ -423,6 +445,20 @@ def test_an_edit_that_cannot_be_applied_is_rejected_whole():
     with pytest.raises(wiki_compiler.EditRejected):
         wiki_compiler._apply_edit(PAGE, "stray text\n" + good)
     assert wiki_compiler._apply_edit(PAGE, "") == PAGE, "no operations: nothing to add"
+
+
+def test_an_edit_carrying_the_replys_own_framing_is_refused():
+    page = "---\ntitle: A\nupdated: 2026-12-01\n---\n# A\n\n## Notes\n\n- old\n"
+    with pytest.raises(wiki_compiler.EditRejected, match="not page text"):
+        wiki_compiler._apply_edit(page, "@@ add bottom ## Notes\n- new\n</page>\n")
+    with pytest.raises(wiki_compiler.EditRejected, match="not page text"):
+        wiki_compiler._apply_edit(page, "@@ add bottom ## Notes\n- new\n--- CLAIMS: projects/a.md ---\n")
+
+
+def test_a_backfilled_day_does_not_move_the_pages_date_back():
+    page = "---\ntitle: A\nupdated: 2026-12-01\n---\n# A\n\n## Notes\n\n- old\n"
+    assert "updated: 2026-12-01\n" in wiki_compiler._apply_edit(page, "@@ add bottom ## Notes\n- new\n", day="2026-11-20")
+    assert "updated: 2026-12-05\n" in wiki_compiler._apply_edit(page, "@@ add bottom ## Notes\n- new\n", day="2026-12-05")
 
 
 def test_a_stray_closing_line_ends_an_operation():

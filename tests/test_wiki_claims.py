@@ -175,7 +175,6 @@ def test_batches_are_all_or_nothing(conn):
     ({"claims": [claim("x", "retra://session/s-fri", subject="")]}, "no subject"),
     ({"confirmedClaimIds": [99]}, "not a live claim"),
     ({"confirmedClaimIds": "1"}, "list of claim ids"),
-    ({}, "at least one claim"),
 ])
 def test_rejected_decisions(conn, decisions, error):
     with pytest.raises(ClaimsRejected, match=error):
@@ -183,14 +182,14 @@ def test_rejected_decisions(conn, decisions, error):
     assert _count(conn) == 0
 
 
-def test_one_decision_per_claim_and_page_keeps_a_claim(conn):
+def test_one_decision_per_claim_and_a_page_may_end_with_none(conn):
     cid = add(conn, FRI, claim("A", "retra://session/s-fri"))["added"][0]
     with pytest.raises(ClaimsRejected, match="more than one decision"):
         add(conn, FRI, confirmedClaimIds=[cid], retractedClaimIds=[cid])
-    with pytest.raises(ClaimsRejected, match="at least one claim"):
-        add(conn, FRI, retractedClaimIds=[cid])
     with pytest.raises(ClaimsRejected, match="not a live claim on projects/other.md"):
         add(conn, FRI, page="projects/other.md", confirmedClaimIds=[cid])
+    add(conn, FRI, retractedClaimIds=[cid])
+    assert claims.live_claims(conn, PAGE) == []
 
 
 def test_contested_cites_both_sides(conn):

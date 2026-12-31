@@ -1,19 +1,19 @@
 """
 Retra Obsidian Export
-Generates richly interlinked daily notes for Obsidian.
+Generates the daily notes of the Obsidian vault.
 
-Uses [[wikilinks]] throughout so that Obsidian's graph view
-shows relationships between days, apps, projects, categories, and domains.
+The vault follows the graph (ontology/vault.py): a day links to the
+projects, people and interests it involved, each of which is one note,
+so Obsidian's graph view shows entities and the days around them.
 
-Vault structure created:
+Vault structure:
   Retra/
-    2026-04-02.md          ← daily notes (interlinked to prev/next day)
-    Apps/Cursor.md          ← one note per app
-    Projects/retra.md     ← one note per detected project
-    Categories/Deep Work.md ← one note per category
+    2026-04-02.md                 ← daily notes, linked to the nearest days
+    Projects/retra.md             ← one note per entity, written from the graph
+    People/, Organizations/, Interests/, Topics/
 """
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +22,7 @@ from storage.database import Database
 from export.summarizer import generate_summary, detect_projects
 from config.settings import get_settings, DB_PATH
 from export import pipeline_status
+from ontology import vault
 
 
 # Category emoji map
@@ -52,6 +53,8 @@ def generate_daily_note(
     target_date: Optional[date] = None,
     include_ai_summary: bool = True,
     prefer_cached_ai: bool = True,
+    links: Optional["vault.Links"] = None,
+    days: Optional[list[str]] = None,
 ) -> str:
     """
     Generate a full Obsidian daily note for the given date.
@@ -88,7 +91,7 @@ def generate_daily_note(
     projects = detect_projects(summary)
     domains = _extract_domains(summary.sessions)
 
-    return _render_markdown(summary, ai_text, projects, domains)
+    return _render_markdown(summary, ai_text, projects, domains, links, days)
 
 
 def _render_markdown(
@@ -96,16 +99,23 @@ def _render_markdown(
     ai_summary: Optional[str] = None,
     projects: Optional[dict[str, int]] = None,
     domains: Optional[dict[str, int]] = None,
+    links: Optional["vault.Links"] = None,
+    days: Optional[list[str]] = None,
 ) -> str:
-    """Render the daily note as markdown with [[wikilinks]] for graph connectivity."""
+    """Render the daily note. It links to what the graph knows (`links`): a
+    project name to its project, a website to the interest it belongs to,
+    the people of the day. Apps, categories and names nobody claimed stay
+    plain text, so the vault's graph shows entities, not every app and site."""
     d = summary.date
     day_name = d.strftime("%A")
     date_display = d.strftime("%B %d, %Y")
     short_date = d.strftime("%Y-%m-%d")
 
-    # Prev / next day links
-    prev_date = (d - timedelta(days=1)).strftime("%Y-%m-%d")
-    next_date = (d + timedelta(days=1)).strftime("%Y-%m-%d")
+    # One line per project entity: the names of one project add up.
+    project_lines: dict[str, int] = {}
+    for proj, mins in (projects or {}).items():
+        shown = (links.link(links.project(proj)) if links else None) or proj
+        project_lines[shown] = project_lines.get(shown, 0) + mins
 
     # Collect all unique apps used
     apps_used = []
@@ -139,8 +149,9 @@ def _render_markdown(
     lines.append("")
 
     # ── Nav links ──
-    lines.append(f"⬅️ [[{prev_date}|Previous Day]] · ➡️ [[{next_date}|Next Day]]")
-    lines.append("")
+    if nav := vault.nav_line(short_date, days or []):
+        lines.append(nav)
+        lines.append("")
 
     # ── Header ──
     lines.append(f"# 📊 Retra — {day_name[:3]}, {date_display}")
@@ -165,10 +176,9 @@ def _render_markdown(
         emoji = CATEGORY_EMOJI.get(session.category, "⚪")
         start = session.start_time.strftime("%H:%M")
         end = session.end_time.strftime("%H:%M")
-        app_link = f"[[Apps/{session.app_name}|{session.app_name}]]" if session.category != "idle" else session.app_name
         title = session.window_titles[0] if session.window_titles else ""
         title_display = f" — {title}" if title else ""
-        lines.append(f"{emoji} `{start}–{end}` **{app_link}**{title_display}")
+        lines.append(f"{emoji} `{start}–{end}` **{session.app_name}**{title_display}")
 
     lines.append("")
 
@@ -182,8 +192,7 @@ def _render_markdown(
     for cat in summary.category_breakdown():
         if cat["minutes"] > 0:
             pct = round((cat["minutes"] / active) * 100)
-            cat_link = f"[[Categories/{cat['name']}\\|{cat['name']}]]"
-            lines.append(f"| {cat_link} | {_fmt_min(cat['minutes'])} | {pct}% |")
+            lines.append(f"| {cat['name']} | {_fmt_min(cat['minutes'])} | {pct}% |")
 
     lines.append("")
 
@@ -191,8 +200,8 @@ def _render_markdown(
     if projects:
         lines.append("## 🗂️ Projects")
         lines.append("")
-        for proj, mins in sorted(projects.items(), key=lambda x: -x[1]):
-            lines.append(f"- [[Projects/{proj}|{proj}]] — {_fmt_min(mins)}")
+        for shown, mins in sorted(project_lines.items(), key=lambda x: -x[1]):
+            lines.append(f"- {shown} — {_fmt_min(mins)}")
         lines.append("")
 
     # ── Top Domains (with [[Domain]] links) ──
@@ -201,8 +210,12 @@ def _render_markdown(
         lines.append("")
         for domain, mins in sorted(domains.items(), key=lambda x: -x[1])[:10]:
             if mins >= 1:
-                lines.append(f"- [[Domains/{domain}|{domain}]] — {_fmt_min(mins)}")
+                shown = (links.link(links.interest(domain), domain) if links else None) or domain
+                lines.append(f"- {shown} — {_fmt_min(mins)}")
         lines.append("")
+
+    if links:
+        lines.extend(vault.graph_sections(links, short_date))
 
     # ── AI Reflection ──
     if ai_summary:
@@ -223,17 +236,16 @@ def _render_markdown(
 
     for s in top_sessions:
         emoji = CATEGORY_EMOJI.get(s.category, "⚪")
-        app_link = f"[[Apps/{s.app_name}|{s.app_name}]]"
-        cat_link = f"[[Categories/{CATEGORY_LABELS.get(s.category, 'Other')}|{CATEGORY_LABELS.get(s.category, 'Other')}]]"
         titles = " → ".join(s.window_titles[:3]) if s.window_titles else ""
-        lines.append(f"- {emoji} **{app_link}** ({s.duration_display}) · {cat_link} — {titles}")
+        lines.append(f"- {emoji} **{s.app_name}** ({s.duration_display}) · "
+                     f"{CATEGORY_LABELS.get(s.category, 'Other')} — {titles}")
 
     lines.append("")
 
     # ── Apps Used ──
     lines.append("## 🖥️ Apps Used")
     lines.append("")
-    lines.append(" · ".join(f"[[Apps/{app}|{app}]]" for app in apps_used))
+    lines.append(" · ".join(apps_used))
     lines.append("")
 
     # ── Footer ──
@@ -267,150 +279,6 @@ def _extract_domains(sessions: list[Session]) -> dict[str, int]:
     return {d: secs // 60 for d, secs in domain_secs.items()}
 
 
-# ── Linked note generators ──
-
-def _generate_app_note(app_name: str, output_dir: Path, daily_date: str):
-    """Create or update an App note that backlinks to daily notes."""
-    app_dir = output_dir / "Apps"
-    app_dir.mkdir(parents=True, exist_ok=True)
-    filepath = app_dir / f"{_safe_filename(app_name)}.md"
-
-    # If note exists, append the daily link if not already there
-    daily_link = f"[[{daily_date}]]"
-    if filepath.exists():
-        content = filepath.read_text(encoding="utf-8")
-        if daily_link not in content:
-            content = content.rstrip() + f"\n- {daily_link}\n"
-            filepath.write_text(content, encoding="utf-8")
-        return
-
-    lines = [
-        "---",
-        f"type: app",
-        f"name: {app_name}",
-        f"tags: [retra, app]",
-        "---",
-        "",
-        f"# 🖥️ {app_name}",
-        "",
-        "App tracked by Retra.",
-        "",
-        "## Daily Usage",
-        "",
-        f"- {daily_link}",
-        "",
-    ]
-    filepath.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _generate_project_note(project_name: str, output_dir: Path, daily_date: str):
-    """Create or update a Project note that backlinks to daily notes."""
-    proj_dir = output_dir / "Projects"
-    proj_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = _safe_filename(project_name)
-    filepath = proj_dir / f"{safe_name}.md"
-
-    daily_link = f"[[{daily_date}]]"
-    if filepath.exists():
-        content = filepath.read_text(encoding="utf-8")
-        if daily_link not in content:
-            content = content.rstrip() + f"\n- {daily_link}\n"
-            filepath.write_text(content, encoding="utf-8")
-        return
-
-    lines = [
-        "---",
-        f"type: project",
-        f"name: {project_name}",
-        f"tags: [retra, project]",
-        "---",
-        "",
-        f"# 🗂️ {project_name}",
-        "",
-        "Project detected by Retra from window titles.",
-        "",
-        "## Work Sessions",
-        "",
-        f"- {daily_link}",
-        "",
-    ]
-    filepath.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _generate_category_note(category_name: str, output_dir: Path, daily_date: str):
-    """Create or update a Category note that backlinks to daily notes."""
-    cat_dir = output_dir / "Categories"
-    cat_dir.mkdir(parents=True, exist_ok=True)
-    filepath = cat_dir / f"{_safe_filename(category_name)}.md"
-
-    daily_link = f"[[{daily_date}]]"
-    if filepath.exists():
-        content = filepath.read_text(encoding="utf-8")
-        if daily_link not in content:
-            content = content.rstrip() + f"\n- {daily_link}\n"
-            filepath.write_text(content, encoding="utf-8")
-        return
-
-    emoji = {"Deep Work": "🟡", "Communication": "🔵", "Browsing": "🟣",
-             "Entertainment": "🔴", "Writing": "🟢", "Learning": "🩵", "Other": "⚪"}.get(category_name, "⚪")
-
-    lines = [
-        "---",
-        f"type: category",
-        f"name: {category_name}",
-        f"tags: [retra, category]",
-        "---",
-        "",
-        f"# {emoji} {category_name}",
-        "",
-        "Activity category tracked by Retra.",
-        "",
-        "## Days",
-        "",
-        f"- {daily_link}",
-        "",
-    ]
-    filepath.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _generate_domain_note(domain: str, output_dir: Path, daily_date: str):
-    """Create or update a Domain note that backlinks to daily notes."""
-    dom_dir = output_dir / "Domains"
-    dom_dir.mkdir(parents=True, exist_ok=True)
-    filepath = dom_dir / f"{_safe_filename(domain)}.md"
-
-    daily_link = f"[[{daily_date}]]"
-    if filepath.exists():
-        content = filepath.read_text(encoding="utf-8")
-        if daily_link not in content:
-            content = content.rstrip() + f"\n- {daily_link}\n"
-            filepath.write_text(content, encoding="utf-8")
-        return
-
-    lines = [
-        "---",
-        f"type: domain",
-        f"name: {domain}",
-        f"tags: [retra, domain]",
-        "---",
-        "",
-        f"# 🌐 {domain}",
-        "",
-        "Website tracked by Retra.",
-        "",
-        "## Visits",
-        "",
-        f"- {daily_link}",
-        "",
-    ]
-    filepath.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _safe_filename(name: str) -> str:
-    """Sanitize a string for use as a filename."""
-    return name.replace("/", "-").replace("\\", "-").replace(":", "-").replace(".", "_")
-
-
 def export_to_obsidian(
     target_date: Optional[date] = None,
     compile_wiki: bool = True,
@@ -440,49 +308,62 @@ def export_to_obsidian(
             print(f"[Retra] Wiki compile skipped: {e}")
             pipeline_status.record("wiki", ok=False, detail=str(e))
 
+    try:
+        write_entity_notes()  # after the compile, which rebuilds the graph
+    except Exception as e:
+        print(f"[Retra] Entity notes skipped: {e}")
+
     return filepath
 
 
+def _graph_links(conn) -> Optional["vault.Links"]:
+    """What the graph knows, for the notes to link to. None before the first
+    build of the graph: the notes are then written without links."""
+    from mcp_server.store import redact_text
+    from ontology.schema import load
+    try:
+        if not conn.execute("SELECT 1 FROM entities LIMIT 1").fetchone():
+            return None
+        return vault.Links(conn, load(), is_private=lambda text: redact_text(text) != text)
+    except Exception as e:
+        print(f"[Retra] Notes written without entity links: {e}")
+        return None
+
+
+def write_entity_notes() -> Optional[dict]:
+    """One note per entity of the graph, in the vault's folders."""
+    with Database(DB_PATH)._conn() as conn:
+        links = _graph_links(conn)
+        return vault.write_entity_notes(links, get_settings().obsidian.output_dir) if links else None
+
+
 def _write_daily_notes(target_date: date, prefer_cached_ai: bool) -> Path:
-    """Write the daily note and its linked app/project/category/domain notes."""
+    """Write the daily note, linked to the graph's entities."""
     settings = get_settings()
-    db = Database(DB_PATH)
-    summary = db.compute_daily_summary(target_date)
-    projects = detect_projects(summary)
-    domains = _extract_domains(summary.sessions)
-
-    content = generate_daily_note(
-        target_date,
-        include_ai_summary=True,
-        prefer_cached_ai=prefer_cached_ai,
-    )
-
     output_dir = settings.obsidian.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-
     short_date = target_date.strftime("%Y-%m-%d")
-    filename = f"{short_date}.md"
-    filepath = output_dir / filename
+    days = sorted(set(vault.day_notes(output_dir)) | {short_date})
+    with Database(DB_PATH)._conn() as conn:
+        content = generate_daily_note(
+            target_date,
+            include_ai_summary=True,
+            prefer_cached_ai=prefer_cached_ai,
+            links=_graph_links(conn),
+            days=days,
+        )
+    filepath = output_dir / f"{short_date}.md"
+    is_new = not filepath.exists()
     filepath.write_text(content, encoding="utf-8")
 
-    # Generate linked notes for graph connectivity (idempotent — only appends
-    # the daily link if not already present).
-    seen_apps = set()
-    for s in summary.sessions:
-        if s.app_name not in seen_apps and s.category != "idle":
-            seen_apps.add(s.app_name)
-            _generate_app_note(s.app_name, output_dir, short_date)
-
-    for proj in (projects or {}):
-        _generate_project_note(proj, output_dir, short_date)
-
-    for cat in summary.category_breakdown():
-        if cat["minutes"] > 0:
-            _generate_category_note(cat["name"], output_dir, short_date)
-
-    for domain, mins in (domains or {}).items():
-        if mins >= 1:
-            _generate_domain_note(domain, output_dir, short_date)
+    # A new day gives its neighbours a day to point at.
+    if is_new:
+        notes = vault.day_notes(output_dir)
+        for other in (max((d for d in days if d < short_date), default=None),
+                      min((d for d in days if d > short_date), default=None)):
+            if other and (text := notes[other].read_text(encoding="utf-8")) and vault._NAV_RE.search(text):
+                notes[other].write_text(vault._NAV_RE.sub(lambda m: vault.nav_line(other, days), text, count=1),
+                                        encoding="utf-8")
 
     print(f"[Retra] Journal exported to: {filepath}")
     return filepath

@@ -34,6 +34,11 @@ Usage:
     python main.py ontology same <Type> "<keep>" "<other>"...  Decide these names are one entity
     python main.py ontology different <Type> "<a>" "<b>"  Decide these two are not the same, so it stops asking
     python main.py ontology not <Type> "<name>"   Decide this name is not an entity of that type
+    python main.py ontology person "<name>"       Keep someone the records alone are too thin to create
+    python main.py ontology owner "<project>" "<organization>"  Decide which organization a project belongs to
+    python main.py ontology kind "<project>" work|personal|open_source  Decide what kind of project it is
+    python main.py ontology wiki [--apply]        Show (or make) the page moves that put each wiki page in its entity's folder
+    python main.py ontology vault [--apply]       Show (or make) the Obsidian vault follow the graph: a note per entity, days linked to them
     python main.py ontology project "<name>"      Decide a wiki page with no folder is a project of mine
     python main.py ontology name <Type> "<name>" "<shown as>"  Choose the name an entity is shown under
     python main.py brief [--hook]  Print the session-start brief for this folder (--hook: read a Claude Code hook's JSON from stdin)
@@ -364,12 +369,18 @@ def cmd_ontology(*args: str):
     from ontology.schema import load
     from storage.database import Database
 
+    if args and args[0] == "vault":
+        return _ontology_vault("--apply" in args)
+    if args and args[0] == "wiki":
+        return _ontology_wiki("--apply" in args)
     if args:
         types = load().identity_types()
-        need = {"same": 4, "different": 4, "not": 3, "name": 4, "project": 2}.get(args[0])
-        if need is None or len(args) < need or (args[0] != "project" and args[1] not in types):
+        need = {"same": 4, "different": 4, "not": 3, "name": 4, "project": 2, "person": 2, "owner": 3, "kind": 3}.get(args[0])
+        if (need is None or len(args) < need or (args[0] not in ("project", "person", "owner", "kind") and args[1] not in types)
+                or (args[0] == "kind" and args[2] not in ("work", "personal", "open_source"))):
             print('Usage: python main.py ontology [same <Type> "<keep>" "<other>"... | different <Type> "<a>" "<b>" | not <Type> "<name>" | '
-                  f'project "<name>" | name <Type> "<name>" "<shown as>"]\nTypes: {", ".join(types)}')
+                  f'project "<name>" | person "<name>" | name <Type> "<name>" "<shown as>" | owner "<project>" "<organization>" | '
+                  f'kind "<project>" work|personal|open_source]\nTypes: {", ".join(types)}')
             sys.exit(1)
         decisions = decisions_file.load()
         if args[0] == "same":
@@ -380,6 +391,12 @@ def cmd_ontology(*args: str):
             decisions_file.mark_not(decisions, args[1], args[2])
         elif args[0] == "project":
             decisions_file.mark_project(decisions, args[1])
+        elif args[0] == "person":
+            decisions.people.append(args[1]) if args[1] not in decisions.people else None
+        elif args[0] == "owner":
+            decisions.owners[args[1]] = args[2]
+        elif args[0] == "kind":
+            decisions.kinds[args[1]] = args[2]
         else:
             decisions.names.setdefault(args[1], {})[args[2]] = args[3]
         decisions_file.save(decisions)
@@ -395,6 +412,62 @@ def cmd_ontology(*args: str):
           + f"; {len(graph.refs)} record link(s), {len(graph.review)} question(s) for you")
     for item in graph.review:
         print(f"  ? {item['detail']}" + (f"\n      {item['command']}" if item["command"] else ""))
+
+
+def _ontology_vault(apply: bool):
+    from config.settings import DB_PATH, get_settings
+    from mcp_server.store import redact_text
+    from ontology import vault
+    from ontology.build import rebuild
+    from ontology.schema import load
+    from storage.database import Database
+
+    db = Database(DB_PATH)
+    graph, report = rebuild(db)
+    if not report["conforms"]:
+        print("[Retra] The graph breaks the ontology's rules; fix that first (python main.py ontology).")
+        sys.exit(1)
+    out_dir = get_settings().obsidian.output_dir
+    with db._conn() as conn:
+        links = vault.Links(conn, load(), is_private=lambda text: redact_text(text) != text)
+        todo = vault.plan(links, out_dir)
+        old = ", ".join(f"{n} in {folder}/" for folder, n in todo["old"].items())
+        print(f"[Retra] {todo['entities']} entity note(s) to keep current, {len(todo['daily'])} daily note(s) to relink"
+              + (f", {sum(todo['old'].values())} old note(s) to move out ({old})" if old else "") + ".")
+        if not apply and (todo["daily"] or todo["old"]):
+            print("[Retra] Run `python main.py ontology vault --apply`. Old notes are moved beside the vault, not deleted.")
+            return
+        archive = vault.apply(links, out_dir, todo)
+    print(f"[Retra] Vault follows the graph: {out_dir}" + (f". Old notes are in {archive}" if archive else ""))
+
+
+def _ontology_wiki(apply: bool):
+    from config.settings import DB_PATH
+    from export.wiki_compiler import MANIFEST_PATH, _get_wiki_dir
+    from ontology import wiki
+    from ontology.build import rebuild
+    from ontology.schema import load
+    from storage.database import Database
+
+    db, onto, wiki_dir = Database(DB_PATH), load(), _get_wiki_dir()
+    graph, report = rebuild(db)
+    if not report["conforms"]:
+        print("[Retra] Graph breaks the ontology's rules, no page moved. Run `python main.py ontology`.")
+        sys.exit(1)
+    todo = wiki.plan(graph, onto, wiki_dir)
+    for old, new in todo["blocked"]:
+        print(f"  ! {old} cannot move to {new}: that page exists. Merge them by hand.")
+    for old, new in todo["moves"]:
+        print(f"  {old} -> {new}")
+    if not todo["moves"]:
+        print("[Retra] Every page is in its entity's folder.")
+    elif not apply:
+        print(f"[Retra] {len(todo['moves'])} page(s) to move. Run `python main.py ontology wiki --apply`.")
+    else:
+        with db._conn() as conn:
+            wiki.apply(conn, onto, wiki_dir, todo["moves"], MANIFEST_PATH)
+        rebuild(db)
+        print(f"[Retra] Moved {len(todo['moves'])} page(s).")
 
 
 def cmd_commitment_close(cid: str, status: str):
