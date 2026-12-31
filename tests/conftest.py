@@ -27,6 +27,13 @@ def write_pipeline(path: Path, at: datetime, ok: bool = True, error: str = ""):
     path.write_text(json.dumps({"journal": entry, "ai_summary": entry, "wiki": entry}))
 
 
+@pytest.fixture(autouse=True)
+def no_real_decisions(tmp_path, monkeypatch):
+    """No test reads or writes my real ontology decisions."""
+    from ontology import decisions
+    monkeypatch.setattr(decisions, "DECISIONS_PATH", tmp_path / "ontology_decisions.json")
+
+
 @pytest.fixture
 def retra(tmp_path, monkeypatch):
     """The real MCP server, pointed at a fixture database, vault, daemon

@@ -57,7 +57,8 @@ def compile_daily_note(target_date: date = None, force: bool = False):
     """
     Compile one day's activity records into the wiki.
     Plans one job per touched page (pages whose slug or `aliases:` the
-    records name, plus a job for records no page claims) and runs each with
+    records name, or whose entity in the graph they are attributed to, plus
+    a job for records no page claims) and runs each with
     only that page and its records. Makes no LLM call when the day's records
     and the schema are unchanged since its last complete run, unless `force`;
     within a run, a page already built from the same records is skipped.
@@ -95,6 +96,7 @@ def compile_daily_note(target_date: date = None, force: bool = False):
     # a job even when the day's records don't name it.
     hook = claims.CompileHook(target_date, "\n".join(r.line() for r in records))
     by_ref = {r.ref: r for r in records}
+    entity_names = _entity_names(wiki_dir)
     with wiki_history.lock():
         hook.scrub_private(wiki_dir)
         run = _read_json(RUN_PATH)
@@ -109,7 +111,8 @@ def compile_daily_note(target_date: date = None, force: bool = False):
                     {"page": page, "refs": [r.ref for r in recs], "status": "pending",
                      "input_fingerprint": _fingerprint(schema, day, page, [r.line() for r in recs],
                                                        [i.describe() for i in hook.issues.get(page, [])])}
-                    for page, recs in _plan_jobs(existing, records, flagged=set(hook.issues))
+                    for page, recs in _plan_jobs(existing, records, flagged=set(hook.issues),
+                                                 entity_names=entity_names)
                 ],
             }
             _write_json(RUN_PATH, run)
@@ -165,7 +168,7 @@ def _run_job(wiki_dir: Path, schema: str, day: date, run: dict, i: int,
             return True
 
     if page == NEW_PAGES_JOB:
-        prompt = _build_new_pages_prompt(schema, day.isoformat(), existing, records)
+        prompt = _build_new_pages_prompt(schema, day.isoformat(), existing, records, _my_projects(records))
         editable: set[str] = set()
     else:
         prompt = _build_page_prompt(schema, day.isoformat(), existing, page, records)
@@ -479,19 +482,40 @@ def _mentions(text: str, name: str) -> bool:
     return False
 
 
-def _record_pages(record: "compile_input.Record", names: dict[str, set[str]]) -> list[str]:
+def _entity_names(wiki_dir: Path) -> dict[str, set[str]]:
+    """Rebuild the graph and return, for each page that is an entity's page,
+    every name the graph knows the entity by. Empty when the graph can't be
+    built: records are then routed by page names alone."""
+    try:
+        from ontology import wiki as ontology_wiki
+        from ontology.build import rebuild
+        from storage.database import Database
+        db = Database(compile_input.get_db().db_path)  # the compile's own handle is read-only
+        rebuild(db, wiki_dir=wiki_dir)
+        with db._conn() as conn:
+            return ontology_wiki.entity_names(conn)
+    except Exception as e:
+        print(f"[Retra] Ontology not rebuilt, routing records by page names only: {e}")
+        return {}
+
+
+def _record_pages(record: "compile_input.Record", names: dict[str, set[str]],
+                  entity_names: Optional[dict[str, set[str]]] = None) -> list[str]:
     """The pages a record belongs to. A record attributed to a project goes to
     the one page that names it: the page with the most of its names (one
     with both the folder and the repo name beats one with either), then the
-    one naming its preferred name (the repo's). Otherwise, every page whose
-    slug or alias its text mentions."""
+    one naming its preferred name (the repo's). When no page names it, the
+    page of the entity the graph knows under that name (`entity_names`), so
+    a session in any worktree lands on its project's page. Otherwise, every
+    page whose slug or alias its text mentions."""
     if record.projects:
         wanted = set(record.projects)
-        scored = sorted((-len(n & wanted), min(record.projects.index(x) for x in n & wanted), p)
-                        for p, n in names.items() if n & wanted)
-        if scored:
-            return [scored[0][2]]
-    text = record.text.lower()
+        for known in (names, {p: n for p, n in (entity_names or {}).items() if p in names}):
+            scored = sorted((-len(n & wanted), min(record.projects.index(x) for x in n & wanted), p)
+                            for p, n in known.items() if n & wanted)
+            if scored:
+                return [scored[0][2]]
+    text = (record.names_in or record.text).lower()
     return [p for p, n in names.items() if any(_mentions(text, name) for name in n)]
 
 
@@ -514,7 +538,8 @@ CONFIDENCE_RULES = """**Label each new or changed fact** (a decision, status, pl
 
 
 def _plan_jobs(existing_pages: dict[str, str], records: list["compile_input.Record"],
-               flagged: set[str] = frozenset()) -> list[tuple[str, list["compile_input.Record"]]]:
+               flagged: set[str] = frozenset(),
+               entity_names: Optional[dict[str, set[str]]] = None) -> list[tuple[str, list["compile_input.Record"]]]:
     """One job per page the day's records touch, with only those records,
     plus one per `flagged` page (claims needing a decision), then a
     NEW_PAGES_JOB for attributed sessions and spans no page claims, which
@@ -528,7 +553,7 @@ def _plan_jobs(existing_pages: dict[str, str], records: list["compile_input.Reco
         if r.kind == "day":
             day_record = r
             continue
-        targets = _record_pages(r, names)
+        targets = _record_pages(r, names, entity_names)
         for p in targets:
             by_page[p].append(r)
         if not targets and r.kind in ("session", "span") and r.projects:
@@ -630,10 +655,30 @@ Don't edit the frontmatter; `updated:` is set for you. If the records add
 nothing to this page, output the EDIT block with no operations."""
 
 
+def _my_projects(records: list["compile_input.Record"]) -> str:
+    """The projects of mine these records are attributed to that have no
+    page yet, each with the page to create for it. Empty without a graph."""
+    try:
+        from ontology import wiki as ontology_wiki
+        with compile_input.get_db()._conn() as conn:
+            known = ontology_wiki.pageless_projects(conn)
+    except Exception:
+        return ""
+    pages: dict[str, tuple[str, set[str]]] = {}
+    for r in records:
+        for name in r.projects:
+            if name in known:
+                page, project = known[name]
+                pages.setdefault(page, (project, set()))[1].add(name)
+    return "\n".join(f"  - {page}: {project}" + (f" (in the records as: {', '.join(sorted(names - {project.lower()}))})"
+                                                   if names - {project.lower()} else "")
+                     for page, (project, names) in sorted(pages.items()))
+
+
 def _build_new_pages_prompt(schema: str, day: str, existing_pages: dict[str, str],
-                            records: list["compile_input.Record"]) -> str:
+                            records: list["compile_input.Record"], my_projects: str = "") -> str:
     """The prompt for records no existing page claims: it may only create
-    new pages."""
+    new pages. `my_projects` lists the projects the graph knows among them."""
     return f"""You are the Retra Wiki compiler. Decide whether one day's unclaimed activity records need new wiki pages.
 
 <schema>
@@ -643,6 +688,10 @@ def _build_new_pages_prompt(schema: str, day: str, existing_pages: dict[str, str
 <existing_wiki_pages note="exist; names only. Never output these">
 {_page_list(existing_pages)}
 </existing_wiki_pages>
+
+<my_projects note="projects of mine in these records that have no page yet, with the page to create">
+{my_projects or "  (none)"}
+</my_projects>
 
 <records date="{day}">
 {_records_block(records)}
@@ -671,6 +720,10 @@ TASK: Create a page for each real project or person in the records that has none
    When a repo's folder and code-host names differ, name the page after one and
    list the other in `aliases:` frontmatter.
 5. **People go in `people/`, not `projects/`.**
+   A project listed in <my_projects> gets its page at exactly the path given
+   there, one page however many names the records use for it. A tool, a
+   library, someone else's repo or a subject I am reading about is not my
+   project: if it deserves a page, the page goes in `learning/`.
 6. Cite the records each fact comes from in parentheses, e.g.
    (retra://session/abc123). Use only references from <records>.
 7. {CONFIDENCE_RULES}
@@ -960,6 +1013,7 @@ class EditRejected(ValueError):
 _OP_RE = re.compile(r"^@@ (replace|add top|add bottom|insert after|insert before) (#{1,6} \S.*?)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6}) +(\S.*?)\s*$")
 _UPDATED_RE = re.compile(r"^updated:.*$", re.M)
+_PROTOCOL_LINE_RE = re.compile(r"^\s*(?:</?page\b[^>]*>|===.*===|--- CLAIMS: .* ---)\s*$")
 
 
 def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
@@ -1013,6 +1067,8 @@ def _apply_edit(content: str, edit: str, day: Optional[str] = None) -> str:
             ops.append((m.group(1), m.group(2), []))
             closed = False
         elif ops and not closed:
+            if _PROTOCOL_LINE_RE.match(line):  # the reply's own framing, not page text
+                raise EditRejected(f"not page text: {line.strip()[:80]!r}")
             ops[-1][2].append(line)
         elif line.strip():
             raise EditRejected(f"text outside an operation: {line.strip()[:80]!r}")
@@ -1050,7 +1106,9 @@ def _apply_edit(content: str, edit: str, day: Optional[str] = None) -> str:
             lines[start:start] = [*body, ""]
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
     if day and text.startswith("---\n") and (end := text.find("\n---", 4)) >= 0:
-        text = _UPDATED_RE.sub(f"updated: {day}", text[:end], count=1) + text[end:]
+        # A backfilled day must not move the page's date backwards.
+        text = _UPDATED_RE.sub(lambda m: f"updated: {max(day, m.group(0).split(':', 1)[1].strip()[:10])}",
+                               text[:end], count=1) + text[end:]
     return text
 
 

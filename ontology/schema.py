@@ -9,6 +9,7 @@ over a built graph and reports what breaks them.
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 ONTOLOGY_PATH = Path(__file__).with_name("retra.json")
 SCHEMA = "retra.ontology/v1"
@@ -48,6 +49,14 @@ class Ontology:
     def allows(self, edge: str, src: str, dst: str) -> bool:
         e = self.edges.get(edge)
         return bool(e) and src in _as_list(e["from"]) and dst in _as_list(e["to"])
+
+    def wiki_folder(self, type_: str) -> Optional[str]:
+        """The wiki folder that holds the pages of this type, if it has pages."""
+        return self.entities[type_].get("wiki", {}).get("folder")
+
+    def vault_folder(self, type_: str) -> Optional[str]:
+        """The folder of the Obsidian vault that holds this type's notes, if it has notes."""
+        return self.entities[type_].get("vault", {}).get("folder")
 
     def required_fields(self, type_: str) -> list[str]:
         return [n for n, f in self.entities[type_].get("fields", {}).items()

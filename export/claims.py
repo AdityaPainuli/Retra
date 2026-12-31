@@ -347,7 +347,8 @@ def apply_decisions(conn: sqlite3.Connection, page: str, decisions: dict, *, day
     resolves now; only `contested` may be set as a label, and it must cite
     at least two records (both sides); every flagged claim needs a decision,
     an unresolved one can't simply be confirmed, and a private one can only
-    be retracted; the page keeps at least one claim.
+    be retracted. A page may end with no claims: a day with nothing worth
+    keeping must not be made to state that nothing happened.
     """
     errors: list[str] = []
     if not isinstance(decisions, dict):
@@ -414,8 +415,6 @@ def apply_decisions(conn: sqlite3.Connection, page: str, decisions: dict, *, day
         elif cid not in handled:
             errors.append(f"evidence debt: claim {cid} {issue.describe()}; confirm, revise or retract it")
 
-    if len(live) - len(set(retracted) | set(revised)) + len(proposed) < 1:
-        errors.append(f"{page} must keep at least one claim")
     if errors:
         raise ClaimsRejected(page, errors)
 
@@ -572,7 +571,10 @@ false and would change the reader's picture if it were, not trivia.
 - Retract only what was never true.
 - Set "confidence": "contested" only when records disagree and it isn't
   settled; cite both sides and keep both, with dates, under "## Contested".
-- Every page keeps at least one claim.""".replace("{MAX_STATEMENT_CHARS}", str(MAX_STATEMENT_CHARS))
+- A claim is something still worth knowing next month: a decision, a status,
+  a result, a plan, who someone is. That a tab or window was open, how many
+  minutes were spent, or that nothing happened is not a claim. Send no
+  claims when the records hold nothing of that kind.""".replace("{MAX_STATEMENT_CHARS}", str(MAX_STATEMENT_CHARS))
 
 
 def prompt_section(conn: sqlite3.Connection, pages: Iterable[str], issues: dict[str, list[Issue]]) -> str:

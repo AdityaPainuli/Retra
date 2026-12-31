@@ -188,6 +188,11 @@ python main.py start
 | `python main.py ontology same <Type> "<keep>" "<other>"` | Decide two names are one entity   |
 | `python main.py ontology different <Type> "<a>" "<b>"` | Decide two names are not the same, so it stops asking |
 | `python main.py ontology not <Type> "<name>"` | Decide a name is not an entity of that type   |
+| `python main.py ontology person "<name>"` | Keep someone the records alone are too thin to create (a call or two, a couple of chat windows) |
+| `python main.py ontology owner "<project>" "<organization>"` | Decide which organization a project belongs to |
+| `python main.py ontology kind "<project>" work\|personal\|open_source` | Decide what kind of project it is |
+| `python main.py ontology wiki [--apply]` | Show, or make, the moves that put each wiki page in its entity's folder |
+| `python main.py ontology vault [--apply]` | Show, or make, the Obsidian vault follow the graph: one note per entity, daily notes linked to them, the old per-app and per-website notes moved beside the vault |
 | `python main.py mcp`                | Run the read-only MCP server (stdio) for local agents   |
 | `python main.py mcp-usage`          | Show how often agents called the MCP server, per week   |
 | `python main.py wiki-eval [--pages N]` | Check sampled wiki claims against the raw records    |
@@ -395,8 +400,12 @@ Or use the **Wiki** page in the dashboard to browse, search, and ask questions i
 
 - **Identity comes from key fields, never the name.** A person is their email, a project is its repository (every worktree and clone that shares a commit is the same project), an organization is its domain.
 - **Names join an entity only through a written rule**, and the rule is stored with the alias. What the rules can't settle is asked (`Dan (Tara)`: the same person?), not guessed.
-- **Your answers are kept** in `data/ontology_decisions.json` and win over every rule: `ontology same`, `ontology different`, `ontology not`, `ontology project "<wiki page>"`, `ontology name`. Interests are declared there too, as lists of sites and calendar words; their hours are counted.
+- **Your answers are kept** in `data/ontology_decisions.json` and win over every rule: `ontology same`, `ontology different`, `ontology not`, `ontology project "<wiki page>"`, `ontology name`, `ontology owner`, `ontology kind`. Interests are declared there too, as lists of sites and calendar words; their hours are counted.
 - **The graph is a view.** It lives in the `entities`, `entity_aliases`, `entity_edges` and `entity_refs` tables and is replaced whole on every build, so a new rule or decision fixes every past record at once. It is checked against the blueprint's rules first and not written if it breaks one.
+- **Thin sources never create a person.** A commit author, a call or chat window title, or fewer than three Slack windows adds to someone the graph already knows. A name left over from WhatsApp or Slack is asked about (`ontology person`), never guessed.
+- **A fact points at everyone it names.** Besides its subject (`ABOUT`), a fact is linked (`MENTIONS`) to each person, organization, project and topic its text names.
+- **The vault follows the graph.** Each type names its vault folder in the blueprint (Projects, People, Organizations, Interests, Topics). Every entity is one note, rewritten from the graph each night. A daily note links to the projects it worked on, the people it involved and the interest a website belongs to; apps, categories and names nobody claimed are plain text. So Obsidian's graph view shows entities and the days around them, not a dot per website.
+- **The wiki follows the graph.** Each type names its wiki folder in the blueprint (projects, people, learning). `ontology wiki` lists the pages that sit in the wrong folder for what they are and `--apply` moves them, with their links, stored facts and index, in one commit of the wiki's history. No page text is rewritten. Every compile rebuilds the graph first and sends a record to the page of the entity it is attributed to, so a session in any worktree lands on its project's page, and a new page for a project of mine is named after the project.
 
 ### MCP Server
 

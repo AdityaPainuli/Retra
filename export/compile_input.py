@@ -30,7 +30,7 @@ from mcp_server.store import (
 MAX_SPANS = 40
 MAX_URLS = 30
 MAX_SCREENS = 20
-SCREEN_CHARS = 400
+SCREEN_CHARS = 1000  # the first few hundred are the browser's own tabs and bookmarks
 SESSION_PROMPTS = 5
 
 
@@ -43,6 +43,10 @@ class Record:
     # the repo's code-host name, then the folder's project; spans: the
     # attributed project). Lowercased.
     projects: list[str] = field(default_factory=list)
+    # What may name a page, when it is less than the whole text: a screenshot
+    # belongs to the page its window names, not to every page whose name
+    # shows up somewhere in a browser's bookmarks or tab bar.
+    names_in: Optional[str] = None
 
     def line(self) -> str:
         return f"[{self.ref}] {self.text}"
@@ -182,5 +186,5 @@ def _screen_records(db, start: datetime, end: datetime) -> list[Record]:
             continue
         out.append(Record(f"retra://screen/{r['id']}", "screen",
                           f'Screen text, {r["app_name"]} "{short(r["window_title"])}" at {_hm(r["timestamp"])}: '
-                          f'{short(text, SCREEN_CHARS)}'))
+                          f'{short(text, SCREEN_CHARS)}', names_in=f'{r["app_name"]} {r["window_title"]}'))
     return out

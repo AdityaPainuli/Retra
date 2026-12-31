@@ -181,13 +181,22 @@ def test_two_wiki_pages_for_one_project_are_reported(world):
 def test_a_project_is_work_when_an_organization_owns_it_and_personal_when_i_do(world):
     world.meeting("m1", ("boss@acme.io", "boss@acme.io"))
     for path, sha, remote in ((f"{WORK}/agent", "a1", "github.com/acme/agent"), (f"{WORK}/blog", "b1", "github.com/MeMyself/blog"),
-                              (f"{WORK}/lib", "l1", "github.com/someone/lib")):
-        world.commit(path, sha)
+                              (f"{WORK}/lib", "l1", "github.com/someone/lib"), (f"{WORK}/acme/notes", "n1", None),
+                              (f"{WORK}/acme/scratch/their-tool", "t1", "github.com/vendor/their-tool"),
+                              (f"{WORK}/sketches", "k1", None)):
+        world.commit(path, sha, author="Someone Else" if "their-tool" in path else "Me Myself")
         world.remotes[path] = remote
+    world.commit(f"{WORK}/acme/portal", "p1")  # Acme's code under an account that is not named Acme
+    world.remotes[f"{WORK}/acme/portal"] = "github.com/acme-eng/portal"
 
     g = world.build()
-    assert [named(g, "Project", n).fields["kind"] for n in ("agent", "blog", "lib")] == ["work", "personal", "open_source"]
-    assert (named(g, "Project", "agent").id, "OWNED_BY", named(g, "Organization", "acme.io").id, "name on its path") in g.edges
+    kinds = {e.name: e.fields["kind"] for e in g.of_type("Project")}
+    assert kinds == {"agent": "work", "blog": "personal", "lib": "open_source", "notes": "work",
+                     "their-tool": "open_source", "sketches": "personal", "portal": "work"}
+    acme, owned = named(g, "Organization", "acme.io"), lambda n: {(e, r) for s, e, d, r in g.edges if s == named(g, "Project", n).id}
+    assert owned("agent") == {("OWNED_BY", "repository owner")} and owned("notes") == {("OWNED_BY", "name on its path")}
+    assert owned("their-tool") == set(), "someone else's repository is not Acme's because I cloned it into Acme's folder"
+    assert (named(g, "Person", "me").id, "MEMBER_OF", acme.id, "RT-13") in g.edges, "I wrote commits in a project Acme owns"
 
     world.decisions.kinds["lib"] = "study"
     assert named(world.build(), "Project", "lib").fields["kind"] == "study"
@@ -232,10 +241,43 @@ def test_teams_bots_and_shared_mailboxes_are_not_people(world):
     world.window("WhatsApp", "\u200eMaya 🤓 - WhatsApp voice call")
 
     g = world.build()
-    assert [e.name for e in g.of_type("Person")] == ["Maya"]
+    assert g.of_type("Person") == []
     acme = named(g, "Organization", "acme.io")
     assert records(g, acme, "Commitment") == [team], "a team's promise is its organization's"
     assert g.stats["shared_mailboxes"] == 2
+    assert [r["command"] for r in g.review] == ['python main.py ontology person "Maya"'], "a call alone is asked about"
+
+    world.decisions.people = ["Maya"]
+    g = world.build()
+    maya = named(g, "Person", "Maya")
+    assert maya.fields["chat_events"] == 1 and maya.sources == {"declared", "whatsapp"} and g.review == []
+
+
+def test_thin_sources_add_to_people_i_know_and_never_create_one(world):
+    world.promise("Tara Rao")
+    world.commit(f"{WORK}/lib", "l1", author="Stranger Dev")
+    world.commit(f"{WORK}/lib", "l2")
+    world.commit(f"{WORK}/lib", "l3")
+    world.window("Slack", "Passerby (DM) - Acme - Slack")
+    world.window("Brave Browser", "Tara Rao - Chat [chat.google.com]", at="2026-11-07T10:00:00")
+    world.window("Brave Browser", "Meet - Tara / Me 🔊 [meet.google.com]", at="2026-11-08T10:00:00")
+    world.window("Brave Browser", "Meet - Standup 🔊 [meet.google.com]")
+    world.window("Brave Browser", "(4) Calendar | Me / Tara (External) | Microsoft Teams", at="2026-11-09T10:00:00")
+
+    g = world.build()
+    assert sorted(e.name for e in g.of_type("Person")) == ["Me Myself", "Tara Rao"]
+    tara = named(g, "Person", "Tara")
+    assert (tara.fields["chat_events"], tara.fields["call_events"]) == (1, 2)
+    assert tara.fields["last_contact"] == "2026-11-09T10:00:00" and tara.sources == {"commitments", "chat", "call"}
+    assert [r["subject"] for r in g.review] == ["Passerby"], "a commit author or a meeting title is not asked about"
+
+
+def test_a_full_name_that_comes_after_the_short_one_is_asked_about(world):
+    world.meeting("m1", ("Tara", "tara@acme.io"))
+    world.promise("Tara Rao Iyer")
+    g = world.build()
+    assert len(g.of_type("Person")) == 2
+    assert [r["command"] for r in g.review] == ['python main.py ontology same Person "Tara Rao Iyer" "Tara"']
 
 
 def test_i_am_one_person_across_my_addresses_and_my_commits(world):
@@ -250,8 +292,8 @@ def test_i_am_one_person_across_my_addresses_and_my_commits(world):
     g = world.build()
     me = named(g, "Person", "me")
     assert me.name == "Me Myself" and sorted(me.fields["emails"]) == ["me@acme.io", "me@home.io"]
-    assert len(records(g, me, "Commit")) == 4 and named(g, "Person", "Guest Dev").sources == {"git"}
-    assert sorted(e.name for e in g.of_type("Person")) == ["Guest Dev", "Me Myself"]
+    assert len(records(g, me, "Commit")) == 4 and "chat_events" not in me.fields
+    assert [e.name for e in g.of_type("Person")] == ["Me Myself"], "someone else's commit does not make them a person"
 
 
 def test_my_decisions_win_and_last_through_rebuilds(world, tmp_path):
@@ -286,7 +328,8 @@ def test_my_decisions_win_and_last_through_rebuilds(world, tmp_path):
 
 def test_names_that_read_alike_are_asked_about_never_merged(world):
     world.promise("Aaron")
-    world.window("Slack", "Aron (DM) - Acme - Slack")
+    for minute in (1, 2, 3):
+        world.window("Slack", "Aron (DM) - Acme - Slack", at=f"2026-11-05T10:0{minute}:00")
 
     g = world.build()
     assert len(g.of_type("Person")) == 2
@@ -336,6 +379,26 @@ def test_facts_and_commitments_point_at_what_they_are_about(world):
     assert records(g, named(g, "Person", "tara"), "Fact") == ["2"]
     assert records(g, named(g, "Topic", "graphs"), "Fact") == ["3"]
     assert (g.stats["facts"], g.stats["facts_linked"]) == (3, 3), "a retracted fact is not in the graph"
+
+
+def test_a_fact_also_points_at_everyone_it_names(world):
+    world.commit(f"{WORK}/agent", "a1")
+    world.commit(f"{WORK}/side-quest", "q1")
+    world.commit(f"{WORK}/release", "r1")
+    world.promise("Tara Rao")
+    world.run("INSERT INTO wiki_claims (id, page, subject, statement, confidence, valid_from) VALUES "
+              "(1, 'projects/agent.md', 'agent/owner', 'Tara asked for the release of side-quest by Friday', 'confirmed', '2026-11-01')")
+    g = world.build()
+    links = {(g.entities[eid].name, edge) for eid, edge, kind, ref, _ in g.refs if kind == "Fact"}
+    assert links == {("agent", "ABOUT"), ("Tara Rao", "MENTIONS"), ("side-quest", "MENTIONS")}, "'release' is a word, not a mention"
+
+
+def test_a_folder_i_said_is_not_my_project_stays_out(world):
+    world.commit(f"{WORK}/their-fork", "f1")
+    world.commit(f"{WORK}/agent", "a1")
+    decisions_file.mark_not(world.decisions, "Project", "their-fork")
+    g = world.build()
+    assert [e.name for e in g.of_type("Project")] == ["agent"] and len(records(g, named(g, "Project", "agent"), "Commit")) == 1
 
 
 def test_private_records_create_nothing(world):
@@ -389,3 +452,54 @@ def test_writing_replaces_the_stored_graph_and_keeps_ids(world):
     decisions_file.mark_same(world.decisions, "Person", "Tara Rao", ["Dan"])
     names, _, questions, _ = stored()
     assert "Dan" not in names and names["Tara Rao"] == first[0]["Tara Rao"] and questions == 0
+
+
+# ── the wiki follows the graph ──────────────────────────────────────
+
+def test_a_page_moves_to_the_folder_of_what_it_is(world, tmp_path, monkeypatch):
+    from export import wiki_history
+    from ontology import wiki
+
+    monkeypatch.setattr(wiki_history, "WIKI_GIT_DIR", tmp_path / "wiki.git")
+    monkeypatch.setattr(wiki_history, "WIKI_LOCK_PATH", tmp_path / "wiki.lock")
+    world.commit(f"{WORK}/agent", "a1")
+    world.page("projects", "agent")
+    world.page("projects", "cognee", title="Cognee")
+    world.page("people", "tara", title="Tara")
+    world.promise("Tara")
+    (world.wiki / "projects" / "agent.md").write_text(
+        "---\ntitle: agent\ntype: project\nrelated: [[projects/cognee]]\n---\nUses [[projects/cognee|Cognee]] and [[cognee]].\n")
+    (world.wiki / "projects" / "cognee.md").write_text("---\ntitle: Cognee\ntype: project\n---\n# Cognee\nA graph memory library.\n")
+    world.run("INSERT INTO wiki_claims (page, subject, statement, confidence, valid_from) "
+              "VALUES ('projects/cognee.md', 'cognee/what', 'A library', 'confirmed', '2026-11-01')")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"pages": {"projects/cognee.md": {"page_hash": "old", "run_id": "r1"}}}))
+
+    onto, g = load(), world.build()
+    assert named(g, "Person", "Tara").fields["wiki_pages"] == ["people/tara"]
+    assert [r["kind"] for r in g.review] == ["misfiled_pages"], "a topic under projects/ is reported"
+    todo = wiki.plan(g, onto, world.wiki)
+    assert todo == {"moves": [("projects/cognee", "learning/cognee")], "blocked": []}
+
+    with world.db._conn() as conn:
+        assert wiki.apply(conn, onto, world.wiki, todo["moves"], manifest) == ["learning/cognee.md"]
+        assert [r[0] for r in conn.execute("SELECT page FROM wiki_claims")] == ["learning/cognee.md"]
+    assert not (world.wiki / "projects" / "cognee.md").exists()
+    assert (world.wiki / "learning" / "cognee.md").read_text() == "---\ntitle: Cognee\ntype: learning\n---\n# Cognee\nA graph memory library.\n"
+    agent = (world.wiki / "projects" / "agent.md").read_text()
+    assert "related: [[learning/cognee]]" in agent and "[[learning/cognee|Cognee]] and [[cognee]]" in agent
+    assert list(json.loads(manifest.read_text())["pages"]) == ["learning/cognee.md"]
+    assert "[[learning/cognee|Cognee]]" in (world.wiki / "index.md").read_text()
+
+    g = world.build()
+    assert g.review == [] and wiki.plan(g, onto, world.wiki)["moves"] == []
+    assert named(g, "Topic", "cognee").fields["wiki_pages"] == ["learning/cognee"]
+
+
+def test_a_move_onto_an_existing_page_is_left_for_me(world):
+    from ontology import wiki
+
+    world.page("projects", "cognee")
+    world.page("learning", "cognee")
+    todo = wiki.plan(world.build(), load(), world.wiki)
+    assert todo["moves"] == [] and todo["blocked"] == [("projects/cognee", "learning/cognee")]

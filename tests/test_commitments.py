@@ -238,6 +238,31 @@ def test_a_closed_promise_read_again_isnt_reopened_as_new(retra):
                                 "q3", retra.now) != cid
 
 
+def test_a_closed_promise_read_in_another_session_of_the_same_work_isnt_new(retra):
+    db = _db()
+    cid = db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://session/a?day=2026-01-01",
+                               "session", "q", retra.now)
+    db.close_commitment(cid, "done", at=retra.now + timedelta(hours=2))
+    assert db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://session/b?day=2026-01-01",
+                                "session", "q", retra.now + timedelta(hours=1)) == cid
+    assert db.record_commitment("mine", "Anna", "Send the deck", None, None, None, "retra://session/c?day=2026-01-02",
+                                "session", "q", retra.now + timedelta(days=1)) != cid, "said after it was closed"
+
+
+def test_a_forked_session_is_not_read_twice(retra):
+    db = _db()
+    now = retra.now
+    old = [((now - timedelta(minutes=30 - i)).isoformat(), "prompt", f"shared message {i}") for i in range(3)]
+    for sid, own in (("parent", []), ("fork", [((now - timedelta(minutes=5)).isoformat(), "prompt", "only in the fork")])):
+        db.save_agent_session({
+            "session_id": sid, "source": "claude-code", "cwd": "/work/x", "project": "x", "branch": "main",
+            "title": sid, "started_at": (now - timedelta(hours=1)).isoformat(), "ended_at": now.isoformat(),
+            "prompt_count": 3, "files": "[]", "prs": "[]", "last_status": None, "last_reply": None,
+            "log_path": f"/{sid}.jsonl", "log_size": 1, "log_mtime": 1.0}, old + own)
+    text = "".join(u.text for u in cm._session_units(db, now - timedelta(days=1)) if "parent" in u.ref or "fork" in u.ref)
+    assert text.count("shared message 1") == 1 and "only in the fork" in text
+
+
 def test_a_promise_and_its_completion_in_one_batch(retra):
     db = _db()
     cm.scan(db, llm=FakeLLM(lambda p: {"commitments": [_promise(

@@ -7,6 +7,7 @@ decision has to survive that.
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from config.settings import DATA_DIR
 
@@ -20,6 +21,8 @@ class Decisions:
     same: dict[str, list[list[str]]] = field(default_factory=dict)
     # type -> pairs of names that are two entities, however alike they read.
     different: dict[str, list[list[str]]] = field(default_factory=dict)
+    # People I said to keep, whom the records alone are too thin to create.
+    people: list[str] = field(default_factory=list)
     # type -> names that are not an entity of that type.
     not_: dict[str, list[str]] = field(default_factory=dict)
     # type -> {a name or key of the entity: the name to show}.
@@ -36,21 +39,23 @@ class Decisions:
     ignore_domains: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict:
-        return {"same": self.same, "different": self.different, "not": self.not_, "names": self.names, "projects": self.projects, "kinds": self.kinds,
+        return {"same": self.same, "different": self.different, "people": self.people, "not": self.not_, "names": self.names, "projects": self.projects, "kinds": self.kinds,
                 "owners": self.owners, "interests": self.interests, "ignore_domains": self.ignore_domains}
 
 
-def load(path: Path = DECISIONS_PATH) -> Decisions:
+def load(path: Optional[Path] = None) -> Decisions:
+    path = path or DECISIONS_PATH
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return Decisions()
-    return Decisions(same=raw.get("same", {}), different=raw.get("different", {}), not_=raw.get("not", {}), names=raw.get("names", {}),
+    return Decisions(same=raw.get("same", {}), different=raw.get("different", {}), people=raw.get("people", []), not_=raw.get("not", {}), names=raw.get("names", {}),
                      projects=raw.get("projects", []), kinds=raw.get("kinds", {}), owners=raw.get("owners", {}),
                      interests=raw.get("interests", []), ignore_domains=raw.get("ignore_domains", []))
 
 
-def save(decisions: Decisions, path: Path = DECISIONS_PATH):
+def save(decisions: Decisions, path: Optional[Path] = None):
+    path = path or DECISIONS_PATH
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")

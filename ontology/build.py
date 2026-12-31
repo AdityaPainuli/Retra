@@ -27,7 +27,35 @@ _SLACK_DM_RE = re.compile(r"^[!*\s]*(.+?) \(DM\) - (.+?)(?: - \d+ new items?)? -
 _SLACK_HUDDLE_RE = re.compile(r"^Huddle: @(.+?) - (.+?)(?: - \d+ new items?)? - Slack")
 _WHATSAPP_CALL_RE = re.compile(r"^(.+?) - WhatsApp (?:voice|video) call")
 _SESSION_URI_RE = re.compile(r"^retra://session/([^?]+)")
-_CONTACT_SOURCES = ("calendar", "slack", "whatsapp", "commitments")
+_GOOGLE_CHAT_RE = re.compile(r"^(?:\(\d+\) )?(.+?) - Chat\b.*\[chat\.google\.com\]")
+_MEET_RE = re.compile(r"^Meet - (.+?)\s*\[meet\.google\.com\]")
+_TEAMS_RE = re.compile(r"\| ([^|]+?) \| Microsoft Teams")
+# The windows that name who I am talking to.
+CONTACT_WINDOWS = ("(app_name = 'Slack' OR app_name LIKE '%WhatsApp%' OR window_title LIKE '%chat.google.com%' "
+                   "OR window_title LIKE '%meet.google.com%' OR window_title LIKE '%Microsoft Teams%')")
+
+
+def title_contacts(app: Optional[str], title: Optional[str]) -> Optional[tuple[str, list[str], Optional[str]]]:
+    """The people a chat or call window names: (source, names, chat workspace)."""
+    plain = _plain(title)
+    if app == "Slack":
+        if m := _SLACK_DM_RE.match(title or "") or _SLACK_HUDDLE_RE.match(title or ""):
+            return "slack", m.group(1).split(", "), m.group(2)
+    elif "WhatsApp" in (app or ""):
+        if m := _WHATSAPP_CALL_RE.match(plain):
+            return "whatsapp", [m.group(1)], None
+    elif m := _GOOGLE_CHAT_RE.match(plain):
+        return "chat", [m.group(1)], None
+    elif m := _MEET_RE.match(plain) or _TEAMS_RE.search(plain):
+        names = [n.strip() for n in re.split(r"\s*/+\s*", re.sub(r"\(External\)", "", m.group(1))) if n.strip()]
+        return "call", names, None
+    return None
+
+
+_CONTACT_SOURCES = ("calendar", "slack", "whatsapp", "commitments", "call", "chat")
+# Sources too thin to create a person: they only add to one I already know (RT-14).
+_ASK_BEFORE_CREATING = ("slack", "whatsapp")
+_THIN_SLACK = 3  # fewer Slack windows than this is not yet a person
 # Sites that are work whatever they are filed under; their time needs no interest.
 _WORK_CATEGORIES = ("coding", "communication", "writing")
 
@@ -114,6 +142,8 @@ class _Mention:
     org: Optional[str] = None
     ref: Optional[tuple[str, str, str]] = None
     count: int = 1
+    weak: bool = False  # RT-14: adds to a person I know, never creates one
+    group: bool = False  # a chat with several people
 
 
 class Builder:
@@ -221,17 +251,23 @@ class Builder:
             edge = "OWED_TO" if r["direction"] == "mine" else "OWED_BY"
             mentions.append(_Mention(r["who"], "commitments", r["last_seen"] or r["made_at"], first=r["made_at"],
                                      ref=(edge, "Commitment", str(r["id"]))))
-        for r in self.q("SELECT window_title AS t, count(*) AS n, min(timestamp) AS a, max(timestamp) AS b "
-                        "FROM window_events WHERE app_name = 'Slack' GROUP BY window_title"):
-            m = _SLACK_DM_RE.match(r["t"] or "") or _SLACK_HUDDLE_RE.match(r["t"] or "")
-            if m and not self.is_private(r["t"]):
-                for name in m.group(1).split(", "):
-                    mentions.append(_Mention(name, "slack", r["b"], first=r["a"], org=m.group(2), count=r["n"]))
-        for r in self.q("SELECT window_title AS t, count(*) AS n, min(timestamp) AS a, max(timestamp) AS b "
-                        "FROM window_events WHERE app_name LIKE '%WhatsApp%' GROUP BY window_title"):
-            m = _WHATSAPP_CALL_RE.match(_plain(r["t"]))
-            if m and not self.is_private(r["t"]):
-                mentions.append(_Mention(m.group(1), "whatsapp", r["b"], first=r["a"], count=r["n"]))
+        slack: list[_Mention] = []
+        others: list[_Mention] = []
+        for r in self.q(f"SELECT app_name AS app, window_title AS t, count(*) AS n, min(timestamp) AS a, "
+                        f"max(timestamp) AS b FROM window_events WHERE {CONTACT_WINDOWS} GROUP BY app_name, window_title"):
+            if self.is_private(r["t"]) or not (found := title_contacts(r["app"], r["t"])):
+                continue
+            source, names, workspace = found
+            group = len(names) > (2 if source == "call" else 1)  # a call's title names me too
+            (slack if source == "slack" else others).extend(
+                _Mention(name, source, r["b"], first=r["a"], org=workspace, count=r["n"], weak=source != "slack",
+                         group=group) for name in names)
+        windows = Counter()
+        for m in slack:
+            windows[norm(m.name)] += m.count
+        for m in slack:
+            m.weak = windows[norm(m.name)] < _THIN_SLACK
+        mentions += slack + others
         authors: Counter = Counter()
         shown: dict[str, Counter] = defaultdict(Counter)
         for r in self.q("SELECT author, sha, min(committed_at) AS at, "
@@ -241,9 +277,10 @@ class Builder:
                 continue
             authors[norm(r["author"])] += 1
             shown[norm(r["author"])][_plain(r["author"])] += 1
-            mentions.append(_Mention(r["author"], "git", r["at"], ref=("AUTHORED_BY", "Commit", r["sha"])))
+            mentions.append(_Mention(r["author"], "git", r["at"], ref=("AUTHORED_BY", "Commit", r["sha"]), weak=True))
         for page in self._wiki_pages("people"):
             mentions.append(_Mention(page["title"], "wiki", None, ref=None))
+        mentions += [_Mention(name, "declared", None) for name in self.decisions.people]
 
         # Me: the calendar's own address, and whoever wrote most of the commits.
         me_name = None
@@ -261,7 +298,9 @@ class Builder:
         for m in (m for m in mentions if m.email):
             self._credit(self._person_from_email(m), m)
         named = [m for m in mentions if not m.email]
-        named.sort(key=lambda m: len(norm(self._clean_name(m.name)[0]).split()) == 1)  # full names first
+        # Sources that can create a person first, and among them full names first.
+        named.sort(key=lambda m: (m.weak, len(norm(self._clean_name(m.name)[0]).split()) == 1))
+        self._unknown: dict[str, list] = {}
         for m in named:
             name, hint = self._clean_name(m.name)
             target = self._person_from_name(name, m)
@@ -272,6 +311,11 @@ class Builder:
             other = self._find("Person", hint) or self._by_first_name(norm(hint))
             if other and other.id != target.id:
                 self._ask_same(other, target, f"written as {raw!r}: is {target.name} the same person as {other.name}?")
+        for name, source, count in sorted(self._unknown.values()):
+            if source in _ASK_BEFORE_CREATING and ("Person", norm(name)) not in self._not:
+                seen = f"{count} WhatsApp call window(s)" if source == "whatsapp" else f"{count} Slack window(s)"
+                self._ask("maybe_person", "Person", name, f"{name}: {seen} and nothing else. Someone to keep?",
+                          f'python main.py ontology person "{name}"')
         people = sorted(self.g.of_type("Person"), key=lambda e: e.name)
         for i, a in enumerate(people):
             for b in people[i + 1:]:
@@ -297,7 +341,7 @@ class Builder:
         local, _, domain = m.email.partition("@")
         org = None
         if domain and domain not in self._public:
-            org = self._org_from_domain(domain, m.source, m.at)
+            org = self._org_from_domain(domain, m.source, m.first, m.at)
         if m.me and self._me is not None:
             emails = self._me.fields.setdefault("emails", [])
             if m.email not in emails:
@@ -336,7 +380,7 @@ class Builder:
         words = n.split()
         if self._groups & set(words):  # RT-08: "Acme HR" is Acme
             rest = " ".join(w for w in name.split() if norm(w) not in self._groups)
-            return self._org_from_name(rest, m.source, m.at) if rest else None
+            return self._org_from_name(rest, m.source, m.first, m.at) if rest else None
         if len(words) == 1:
             found = [e for e in self.g.of_type("Person") if e.fields.get("name_norm", "").split()[:1] == [n]]
             if len(found) == 1:  # RT-05
@@ -346,19 +390,28 @@ class Builder:
                 self._ask("ambiguous", "Person", name,
                           f"{name} could be {', '.join(sorted(e.name for e in found))}; kept apart until you say",
                           f'python main.py ontology same Person "<full name>" "{name}"')
+        if m.weak:  # RT-14
+            known = self._unknown.setdefault(n, [name, m.source, 0])
+            known[2] += m.count
+            return None
+        short = [e for e in self.g.of_type("Person") if len(words) > 1 and e.fields.get("name_norm") == words[0]]
         person = self._entity("Person", f"name:{n}", name, m.source, name_norm=n)
         self._alias(person, name)
+        for e in short:  # the full name came after the short one: likely one person, but not mine to merge
+            self._ask_same(person, e, f"{name} and {e.name}: the same person?")
         return person
 
-    def _org_from_domain(self, domain: str, source: str, at: Optional[str]) -> Entity:
+    def _org_from_domain(self, domain: str, source: str, *times: Optional[str]) -> Optional[Entity]:
         label = domain.split(".")[0]
-        org = self._entity("Organization", domain, label.capitalize(), source, at, domain=domain)
+        if ("Organization", norm(domain)) in self._not:
+            return None
+        org = self._entity("Organization", domain, label.capitalize(), source, *times, domain=domain)
         self._alias(org, domain)
         self._alias(org, label)
         self._org_by_letters.setdefault(squash(label), org.id)
         return org
 
-    def _org_from_name(self, name: str, source: str, at: Optional[str]) -> Optional[Entity]:
+    def _org_from_name(self, name: str, source: str, *times: Optional[str]) -> Optional[Entity]:
         n = norm(name)
         if not n or ("Organization", n) in self._not:
             return None
@@ -373,11 +426,11 @@ class Builder:
             if " " in name and " " not in org.name:
                 org.name = _plain(name)  # "Acme Labs" reads better than "Acmelabs"
         if org is None:
-            org = self._entity("Organization", f"name:{n}", _plain(name), source, at)
+            org = self._entity("Organization", f"name:{n}", _plain(name), source)
             self._alias(org, name)
             self._org_by_letters.setdefault(squash(n), org.id)
         org.sources.add(source)
-        org.seen(at)
+        org.seen(*times)
         return org
 
     def _credit(self, target: Optional[Entity], m: _Mention):
@@ -389,14 +442,15 @@ class Builder:
         target.seen(m.first, m.at)
         if m.ref and self.onto.allows(m.ref[0], m.ref[1], target.type):
             self.g.refs.add((target.id, m.ref[0], m.ref[1], m.ref[2], m.at))
-        if target.type != "Person":
+        if target.type != "Person" or target.fields.get("is_me"):
             return
-        if m.source in ("slack", "whatsapp"):
-            target.fields["chat_events"] = target.fields.get("chat_events", 0) + m.count
-        if m.source in _CONTACT_SOURCES and m.at and not target.fields.get("is_me"):
+        if m.source in ("slack", "whatsapp", "chat", "call"):
+            count = ("group_" if m.group else "") + ("call_events" if m.source == "call" else "chat_events")
+            target.fields[count] = target.fields.get(count, 0) + m.count
+        if m.source in _CONTACT_SOURCES and m.at and not m.group:
             target.fields["last_contact"] = max(target.fields.get("last_contact") or m.at, m.at)
         if m.org and not target.fields.get("is_me"):
-            if org := self._org_from_name(m.org, m.source, m.at):
+            if org := self._org_from_name(m.org, m.source, m.first, m.at):
                 self.g.edges.add((target.id, "MEMBER_OF", org.id, "chat workspace"))
 
     # ── projects ────────────────────────────────────────────────────
@@ -436,6 +490,9 @@ class Builder:
         for paths in folders.values():
             paths.sort(key=lambda p: (len(p), p))
             remote = next((r for r in map(self.remote_of, paths) if r), None)
+            names = {Path(p).name for p in paths} | ({remote, remote.rsplit("/", 1)[-1]} if remote else set())
+            if any(("Project", norm(n)) in self._not for n in names):  # RT-12: I said it is not a project of mine
+                continue
             e = self._entity("Project", f"remote:{remote.lower()}" if remote else f"path:{paths[0]}",
                              remote.rsplit("/", 1)[-1] if remote else Path(paths[0]).name, "git",
                              remote=remote, root_path=paths[0], folders=len(paths))
@@ -450,7 +507,8 @@ class Builder:
                 self._alias(e, remote.rsplit("/", 1)[-1])
         commits: Counter = Counter()
         for sha, paths in by_sha.items():
-            e = project_of[next(iter(paths))]
+            if (e := project_of.get(next(iter(paths)))) is None:
+                continue
             commits[e.id] += 1
             e.seen(when[sha])
             self.g.refs.add((e.id, "IN_PROJECT", "Commit", sha, when[sha]))
@@ -499,6 +557,8 @@ class Builder:
         projects = self.g.of_type("Project")
         roots = {e.fields["root_path"]: e for e in projects if e.fields.get("root_path")}
         orgs = self.g.of_type("Organization")
+        my_commits = {ref for eid, edge, _, ref, _ in self.g.refs
+                      if self._me is not None and eid == self._me.id and edge == "AUTHORED_BY"}
         for e in projects:
             root = e.fields.get("root_path")
             if root:
@@ -508,20 +568,25 @@ class Builder:
             owner = self._decided(self.decisions.owners, e)
             org = self._find("Organization", owner) if owner else None
             rule = "RT-12"
-            if org is None:
+            account = e.fields["remote"].split("/")[-2] if e.fields.get("remote") else None
+            mine = account is None or (self._me is not None and squash(account) == squash(self._me.name))
+            if org is None and account:  # the account the repository sits under, by any name I gave it
+                org, rule = self._find("Organization", account), "repository owner"
+            wrote = bool(my_commits & {ref for eid, edge, kind, ref, _ in self.g.refs
+                                       if eid == e.id and edge == "IN_PROJECT" and kind == "Commit"})
+            if org is None and (mine or wrote):  # a repository I only cloned is not an organization's because of where it sits
                 words = {squash(part) for part in Path(root).parts} if root else set()
-                if e.fields.get("remote"):
-                    words.add(squash(e.fields["remote"].split("/")[-2]))
                 found = [o for o in orgs if {squash(o.name), squash(o.fields.get("domain", "").split(".")[0])} & words - {""}]
                 org, rule = (found[0], "name on its path") if len(found) == 1 else (None, rule)
+            if org is None and account:
+                found = [o for o in orgs if squash(account) in {squash(o.name), squash(o.fields.get("domain", "").split(".")[0])}]
+                org, rule = (found[0], "repository owner") if len(found) == 1 else (None, rule)
             if org is not None:
                 self.g.edges.add((e.id, "OWNED_BY", org.id, rule))
-            kind = self._decided(self.decisions.kinds, e) or ("work" if org is not None else None)
-            if kind is None and e.fields.get("remote"):
-                mine = self._me is not None and squash(e.fields["remote"].split("/")[-2]) == squash(self._me.name)
-                kind = "personal" if mine else "open_source"
-            if kind:
-                e.fields["kind"] = kind
+                if wrote:
+                    self.g.edges.add((self._me.id, "MEMBER_OF", org.id, "RT-13"))
+            e.fields["kind"] = (self._decided(self.decisions.kinds, e)
+                                or ("work" if org is not None else "personal" if mine else "open_source"))
 
     def _decided(self, table: dict[str, str], e: Entity) -> Optional[str]:
         for alias, value in table.items():
@@ -572,7 +637,8 @@ class Builder:
 
     def _wiki_projects(self):
         mine = {norm(n) for n in self.decisions.projects}
-        for page in self._wiki_pages("projects"):
+        pages = [(folder, page) for folder in ("projects", "learning") for page in self._wiki_pages(folder)]
+        for folder, page in pages:
             slug = page["slug"]
             if ("Project", norm(slug)) in self._not:
                 continue
@@ -589,27 +655,35 @@ class Builder:
             if e is None and {norm(slug), norm(page["title"])} & mine:  # RT-12: I said it is mine
                 e = self._entity("Project", f"wiki:{slug}", slug, "wiki", wiki_only=True)
             if e is None:  # RT-09: a page with no folder of mine is a topic
-                self._topic(page, "projects")
+                self._topic(page, folder)
                 continue
             e.sources.add("wiki")
-            e.fields.setdefault("wiki_pages", []).append(slug)
+            e.fields.setdefault("wiki_pages", []).append(f"{folder}/{slug}")
             for n in (slug, page["title"]):
                 self._alias(e, n, "wiki page")
-        for page in self._wiki_pages("learning"):
-            self._topic(page, "learning")
         for e in self.g.of_type("Project"):
-            pages = e.fields.get("wiki_pages", [])
+            pages = [p.split("/", 1)[1] for p in e.fields.get("wiki_pages", [])]
             if len(pages) == 1 and not e.fields.get("wiki_only"):
                 e.name = pages[0]  # the name I use for it
             elif len(pages) > 1:
                 self._ask("duplicate_pages", "Project", e.name,
                           f"{len(pages)} wiki pages describe this one project: {', '.join(pages)}")
+        for page in self._wiki_pages("people"):
+            if person := self._find("Person", page["title"]) or self._find("Person", page["slug"]):
+                person.fields.setdefault("wiki_pages", []).append(f"people/{page['slug']}")
+        misfiled = sorted(p for e in self.g.entities.values() for p in e.fields.get("wiki_pages", [])
+                          if self.onto.wiki_folder(e.type) and p.split("/", 1)[0] != self.onto.wiki_folder(e.type))
+        if misfiled:
+            self._ask("misfiled_pages", "Topic", misfiled[0],
+                      f"{len(misfiled)} wiki page(s) sit in the wrong folder for what they are: "
+                      f"{', '.join(misfiled[:6])}{' ...' if len(misfiled) > 6 else ''}",
+                      "python main.py ontology wiki --apply")
 
     def _topic(self, page: dict, folder: str):
         if ("Topic", norm(page["slug"])) in self._not:
             return
-        e = self._entity("Topic", page["slug"], page["title"], "wiki", slug=page["slug"],
-                         wiki_page=f"{folder}/{page['slug']}")
+        e = self._entity("Topic", page["slug"], page["title"], "wiki", slug=page["slug"])
+        e.fields.setdefault("wiki_pages", []).append(f"{folder}/{page['slug']}")
         self._alias(e, page["slug"])
         self._alias(e, page["title"])
 
@@ -652,7 +726,21 @@ class Builder:
 
     def _facts(self):
         total = linked = 0
-        for r in self.q("SELECT id, subject, page, valid_from FROM wiki_claims "
+        # Everyone and everything a fact names besides its subject. A project counts
+        # only under a name that can't be an ordinary word ("release" is one).
+        distinct = {"Person": lambda n: len(n) >= 4, "Organization": lambda n: len(n) >= 3,
+                    "Project": lambda n: len(n) >= 6 and bool(re.search(r"[-_\d]", n)),
+                    "Topic": lambda n: len(n) >= 6 and bool(re.search(r"[-_\d]", n))}
+        named = {re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.I): eid
+                 for (type_, name), (eid, _, _) in self.g.aliases.items()
+                 if type_ in distinct and distinct[type_](name) and "@" not in name and "/" not in name
+                 and not self.g.entities[eid].fields.get("is_me")}
+        firsts = Counter(e.fields.get("name_norm", "").split()[0] for e in self.g.of_type("Person") if e.fields.get("name_norm"))
+        for e in self.g.of_type("Person"):  # a first name only one person I know has
+            first = e.fields.get("name_norm", "").split()[:1]
+            if first and firsts[first[0]] == 1 and len(first[0]) >= 4 and not e.fields.get("is_me"):
+                named[re.compile(rf"(?<!\w){re.escape(first[0])}(?!\w)", re.I)] = e.id
+        for r in self.q("SELECT id, subject, page, statement, valid_from FROM wiki_claims "
                         "WHERE retracted_at IS NULL AND superseded_by IS NULL"):
             total += 1
             names = [r["subject"].split("/")[0], Path(r["page"]).stem]
@@ -661,6 +749,8 @@ class Builder:
             if e is not None:
                 linked += 1
                 self.g.refs.add((e.id, "ABOUT", "Fact", str(r["id"]), r["valid_from"]))
+            for eid in {eid for word, eid in named.items() if eid != getattr(e, "id", None) and word.search(r["statement"])}:
+                self.g.refs.add((eid, "MENTIONS", "Fact", str(r["id"]), r["valid_from"]))
         self.stats["facts"], self.stats["facts_linked"] = total, linked
         for r in self.q("SELECT commitment_id, source_ref, at FROM commitment_evidence WHERE source_kind = 'session'"):
             m = _SESSION_URI_RE.match(r["source_ref"] or "")

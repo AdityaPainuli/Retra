@@ -104,9 +104,10 @@ def _transcript_units(db, since: datetime, changed_since: Optional[datetime] = N
 def _session_units(db, since: datetime, changed_since: Optional[datetime] = None) -> list[Unit]:
     with db._conn() as conn:
         sessions = [dict(r) for r in conn.execute(
-            "SELECT session_id, title, project, cwd, repo FROM agent_sessions WHERE ended_at >= ?",
-            (since.isoformat(),))]
+            "SELECT session_id, title, project, cwd, repo FROM agent_sessions WHERE ended_at >= ? "
+            "ORDER BY started_at, session_id", (since.isoformat(),))]
         out = []
+        said: set[tuple] = set()  # a forked session repeats its parent's messages: read each once
         for s in sessions:
             if session_is_private(s):
                 continue
@@ -115,6 +116,9 @@ def _session_units(db, since: datetime, changed_since: Optional[datetime] = None
                 "AND kind IN ('prompt', 'recap') ORDER BY timestamp, id", (s["session_id"], since.isoformat())).fetchall()
             by_day: dict[str, list] = {}
             for r in rows:
+                if (key := (r["timestamp"], r["kind"], r["text"])) in said:
+                    continue
+                said.add(key)
                 by_day.setdefault(r["timestamp"][:10], []).append(r)
             for day, msgs in by_day.items():
                 lines = [f"[{m['timestamp'][11:16]}] {'Me' if m['kind'] == 'prompt' else 'Agent recap'}: "

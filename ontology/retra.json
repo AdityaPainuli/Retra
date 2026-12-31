@@ -18,7 +18,9 @@
         "is_me": {"type": "bool", "derived": "the calendar's own address, or the author of most commits"},
         "last_contact": {"type": "datetime", "derived": "latest meeting, chat or commitment"}
       },
-      "sources": ["calendar_events.attendees", "commitments.who", "Slack and WhatsApp window titles", "git_commits.author", "wiki people/ pages"]
+      "sources": ["calendar_events.attendees", "commitments.who", "Slack and WhatsApp window titles", "git_commits.author", "wiki people/ pages"],
+      "wiki": {"folder": "people", "type": "person"},
+      "vault": {"folder": "People"}
     },
     {
       "name": "Organization",
@@ -31,7 +33,8 @@
         "name_norm": {"type": "string", "derived": "lowercase, spaces and punctuation dropped"},
         "domain": {"type": "string"}
       },
-      "sources": ["email domains", "Slack workspace names", "team names in commitments", "repo owners"]
+      "sources": ["email domains", "Slack workspace names", "team names in commitments", "repo owners"],
+      "vault": {"folder": "Organizations"}
     },
     {
       "name": "Project",
@@ -48,7 +51,9 @@
         "first_active": {"type": "datetime", "derived": "earliest commit or session"},
         "last_active": {"type": "datetime", "derived": "latest commit or session"}
       },
-      "sources": ["git_commits", "agent_sessions", "window_events.project_hint", "wiki projects/ pages"]
+      "sources": ["git_commits", "agent_sessions", "window_events.project_hint", "wiki projects/ pages"],
+      "wiki": {"folder": "projects", "type": "project"},
+      "vault": {"folder": "Projects"}
     },
     {
       "name": "Interest",
@@ -63,7 +68,8 @@
         "hours": {"type": "minutes", "derived": "time on its sites plus its calendar events"},
         "last_seen": {"type": "datetime", "derived": "latest matching activity"}
       },
-      "sources": ["url_events", "calendar_events"]
+      "sources": ["url_events", "calendar_events"],
+      "vault": {"folder": "Interests"}
     },
     {
       "name": "Topic",
@@ -74,7 +80,9 @@
         "slug": {"type": "string", "required": true},
         "name": {"type": "string", "required": true}
       },
-      "sources": ["wiki projects/ pages with no folder of mine", "wiki learning/ pages"]
+      "sources": ["wiki projects/ pages with no folder of mine", "wiki learning/ pages"],
+      "wiki": {"folder": "learning", "type": "learning"},
+      "vault": {"folder": "Topics"}
     },
     {"name": "Commitment", "layer": "record", "table": "commitments", "key": ["id"],
      "description": "Something I promised someone, or they promised me. Status is derived from later evidence."},
@@ -103,7 +111,9 @@
     {"name": "IN_PROJECT", "from": ["Session", "Commit"], "to": "Project", "card": "many_to_one",
      "derived": "the folder it ran in"},
     {"name": "ABOUT", "from": ["Fact", "Commitment"], "to": ["Project", "Person", "Organization", "Interest", "Topic"], "card": "many_to_many",
-     "derived": "a fact's subject; the project of the session a commitment was made in"}
+     "derived": "a fact's subject; the project of the session a commitment was made in"},
+    {"name": "MENTIONS", "from": "Fact", "to": ["Project", "Person", "Organization", "Topic"], "card": "many_to_many",
+     "derived": "a person, organization, project or topic named in the fact's text that is not its subject"}
   ],
   "rules": [
     {"id": "RT-01", "kind": "required", "class": "*", "severity": "violation",
@@ -129,7 +139,11 @@
     {"id": "RT-11", "kind": "derived", "class": "*",
      "logic": "Status, last contact, activity dates and hours are computed from records on every build, never extracted by a model"},
     {"id": "RT-12", "kind": "decision", "class": "*",
-     "logic": "What I decide (these two are the same, this is not a person) wins over every rule and survives rebuilds"}
+     "logic": "What I decide (these two are the same, this is not a person) wins over every rule and survives rebuilds"},
+    {"id": "RT-13", "kind": "derived", "class": "Person",
+     "logic": "I belong to an organization when I wrote commits in a project it owns"},
+    {"id": "RT-14", "kind": "exclude", "class": "Person",
+     "logic": "A commit author, a call or chat window title, or fewer than three Slack windows adds to a person I already know and never creates one. A WhatsApp or Slack name left over is asked about"}
   ],
   "settings": {
     "public_email_domains": ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "proton.me", "protonmail.com"],
